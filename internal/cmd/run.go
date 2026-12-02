@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ethpandaops/brakebear/internal/config"
+	"github.com/ethpandaops/brakebear/internal/observation"
 	"github.com/ethpandaops/brakebear/internal/service"
 )
 
@@ -53,6 +54,23 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 
 	// Handle signals for graceful shutdown
 	go handleSignals(cancel)
+
+	// Collect-only returns before even constructing a shaping service: every
+	// cleanup/reload/controller path remains unreachable.
+	observer, err := observation.LogStart(ctx, cfg.Observation, logrus.StandardLogger())
+	if err != nil {
+		if cfg.Observation.CollectOnly {
+			return fmt.Errorf("start observations: %w", err)
+		}
+		logrus.WithError(err).Warn("Observation unavailable; shaping continues")
+	}
+	if observer != nil {
+		defer observer.Stop()
+	}
+	if cfg.Observation.CollectOnly {
+		<-ctx.Done()
+		return nil
+	}
 
 	// Create and start the BrakeBear service
 	brakebearService := service.NewService(cfg, logrus.WithField("package", "service"))

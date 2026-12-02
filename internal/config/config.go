@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/ethpandaops/brakebear/internal/observation"
 	"github.com/ethpandaops/brakebear/internal/types"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
@@ -13,6 +14,7 @@ import (
 
 // Config represents the main configuration structure for BrakeBear
 type Config struct {
+	Observation observation.Config `mapstructure:"observation"`
 	// LogLevel specifies the logging level (debug, info, warn, error)
 	LogLevel string `mapstructure:"log_level"`
 	// DockerContainers contains the list of container configurations
@@ -132,7 +134,10 @@ func (c *Config) Validate() error {
 	}
 
 	// Validate that we have at least one container
-	if len(c.DockerContainers) == 0 {
+	if err := c.Observation.Validate(); err != nil {
+		return fmt.Errorf("observation config: %w", err)
+	}
+	if len(c.DockerContainers) == 0 && !c.Observation.CollectOnly {
 		return errors.New("at least one docker container must be configured")
 	}
 

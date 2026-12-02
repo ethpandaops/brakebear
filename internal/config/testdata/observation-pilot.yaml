@@ -1,0 +1,46 @@
+log_level: info
+docker_containers:
+- name: execution
+  download_rate: 1000Mbps
+  upload_rate: 1000Mbps
+  exclusions:
+    private-networks: true
+    docker-networks:
+      names:
+      - '*'
+- name: beacon
+  download_rate: 1000Mbps
+  upload_rate: 1000Mbps
+  exclusions:
+    private-networks: true
+    docker-networks:
+      names:
+      - '*'
+observation:
+  enabled: true
+  collect_only: false
+  host_id: pq-devnet-1-lighthouse-geth-1
+  network: pq-devnet-1
+  genesis_validators_root: '0x3bf106bd27770349630df08783afd0c1e5e5019f1cb232d0a5d00575d3795c60'
+  instrumentation_revision: '4444444444444444444444444444444444444444'
+  deployment_ref: fixture-only-not-a-deployment
+  self_container: brakebear
+  host_namespace: /proc/1/ns/net
+  host_interfaces:
+  - ens3
+  metrics_address: 172.17.0.1:9106
+  provider: digitalocean
+  region: tor1
+  instance_id: ''
+  instance_type: ''
+  services:
+  - id: beacon
+    node_id: lighthouse-geth-1
+    role: beacon
+    container_name: beacon
+    interfaces: []
+  - id: execution
+    node_id: lighthouse-geth-1
+    role: execution
+    container_name: execution
+    interfaces: []
