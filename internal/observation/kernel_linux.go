@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -264,12 +266,15 @@ func parseLink(b []byte) (kernelObject, error) {
 	if v := attrs[unix.IFLA_LINK]; len(v) >= 4 {
 		o.peer = int(binary.NativeEndian.Uint32(v))
 	}
+	if v := attrs[unix.IFLA_TXQLEN]; len(v) >= 4 {
+		o.params = append(o.params, parameter("tx_queue_len_packets", uint64(binary.NativeEndian.Uint32(v))))
+	}
 	// Presence and width come from the actual attributes, never zero-filled wrappers.
 	stat, width := attrs[unix.IFLA_STATS64], 8
 	if len(stat) < 8*8 {
 		stat, width = attrs[unix.IFLA_STATS], 4
 	}
-	names := []string{"rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"}
+	names := []string{"rx_packets", "tx_packets", wireRXBytes, "tx_bytes", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"}
 	for i, name := range names {
 		offset := i * width
 		if len(stat) < offset+width {
@@ -364,7 +369,14 @@ func parseParameters(kind string, options []byte, class bool) []Parameter {
 				result = append(result, parameter("ceil_bps", ceil*8))
 			}
 			result = append(result, parameter("quantum_bytes", uint64(opt.Quantum)))
-			// buffer/cbuffer are scheduler ticks, not bytes. Intentionally not relabelled.
+			// Buffer/cbuffer are scheduler ticks, not bytes. Convert using the
+			// kernel psched scale as tc does; omit when that scale is unavailable.
+			if n, ok := burstBytes(rate, opt.Buffer, netlink.TickInUsec()); ok {
+				result = append(result, parameter("burst_bytes", n))
+			}
+			if n, ok := burstBytes(ceil, opt.Cbuffer, netlink.TickInUsec()); ok {
+				result = append(result, parameter("cburst_bytes", n))
+			}
 		}
 	}
 	if kind == "netem" && len(options) >= 24 {
@@ -379,14 +391,28 @@ func parseParameters(kind string, options []byte, class bool) []Parameter {
 			}
 		}
 	}
-	if (kind == "pfifo" || kind == "bfifo") && len(options) >= 4 {
+	if (kind == wirePFIFO || kind == wireBFIFO || kind == "pfifo_head_drop") && len(options) >= 4 {
 		name := "queue_limit_packets"
-		if kind == "bfifo" {
+		if kind == wireBFIFO {
 			name = "queue_limit_bytes"
 		}
 		result = append(result, parameter(name, uint64(binary.NativeEndian.Uint32(options))))
 	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
+}
+
+// burstBytes reports the effective byte allowance reconstructed from the
+// kernel token-time budget (rounded down), not an original CLI argument.
+func burstBytes(rate uint64, ticks uint32, ticksPerUsec float64) (uint64, bool) {
+	if ticksPerUsec <= 0 || math.IsInf(ticksPerUsec, 0) || math.IsNaN(ticksPerUsec) {
+		return 0, false
+	}
+	value := float64(rate) * float64(ticks) / ticksPerUsec / 1_000_000
+	if value < 0 || value >= math.Exp2(64) || math.IsNaN(value) {
+		return 0, false
+	}
+	return uint64(value), true
 }
 func tcHandle(n uint32) string { return fmt.Sprintf("%x:%x", n>>16, n&0xffff) }
 func tcParent(n uint32) string {

@@ -57,7 +57,11 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 
 	// Collect-only returns before even constructing a shaping service: every
 	// cleanup/reload/controller path remains unreachable.
-	observer, err := observation.LogStart(ctx, cfg.Observation, logrus.StandardLogger())
+	var observer *observation.Runner
+	err = cfg.ObservationError
+	if err == nil {
+		observer, err = observation.LogStart(ctx, cfg.Observation, logrus.StandardLogger())
+	}
 	if err != nil {
 		if cfg.Observation.CollectOnly {
 			return fmt.Errorf("start observations: %w", err)

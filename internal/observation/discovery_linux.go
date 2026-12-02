@@ -20,10 +20,12 @@ import (
 )
 
 type namespaceReader struct {
-	id         string
-	reader     *kernelReader
-	objects    map[string]kernelObject
-	sourceKeys map[string]string
+	id           string
+	invalid      bool
+	readFailures int
+	reader       kernelReading
+	objects      map[string]kernelObject
+	sourceKeys   map[string]string
 }
 type snapshot struct {
 	data       ContextData
@@ -175,7 +177,7 @@ func discover(ctx context.Context, cfg Config, clock *Clock, process string, cli
 		ids := exactCandidates(containers, cfg.SelfContainer, "")
 		if len(ids) == 1 {
 			info, e := cli.ContainerInspect(ctx, ids[0])
-			if e == nil {
+			if e == nil && info.ContainerJSONBase != nil && info.Config != nil {
 				s.data.CollectorContainerID = info.ID
 				s.data.CollectorImage = inspectImage(ctx, cli, info.Image, info.Config.Image)
 			}
@@ -221,7 +223,7 @@ func discover(ctx context.Context, cfg Config, clock *Clock, process string, cli
 			s.data.Coverage.NamespaceDiscovery = wirePartial
 		} else if len(ids) == 1 {
 			info, e := cli.ContainerInspect(ctx, ids[0])
-			if e != nil || info.State == nil || info.State.Pid <= 0 {
+			if e != nil || info.ContainerJSONBase == nil || info.State == nil || info.State.Pid <= 0 || info.Config == nil || info.HostConfig == nil {
 				service.Resolution = wireUnavailable
 				s.data.Coverage.NamespaceDiscovery = wirePartial
 			} else {
@@ -362,7 +364,7 @@ func names(values []string) map[string]bool {
 
 var (
 	//nolint:gochecknoglobals // Immutable metric vocabulary.
-	linkMetrics = []string{"rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors"}
+	linkMetrics = []string{wireRXBytes, "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors"}
 	//nolint:gochecknoglobals // Immutable metric vocabulary.
 	tcMetrics = []string{"bytes", wirePackets, wireDrops, wireOverlimits, "requeues", wireBacklogBytes, wireQlenPackets}
 )
@@ -374,7 +376,7 @@ func sourceMetrics(o kernelObject) []Metric {
 	}
 	result := make([]Metric, 0, len(list))
 	for _, name := range list {
-		m := Metric{Name: name, Kind: "counter", Unit: wirePackets, Availability: wireNotExposed}
+		m := Metric{Name: name, Kind: wireCounter, Unit: wirePackets, Availability: wireNotExposed}
 		if strings.Contains(name, "bytes") {
 			m.Unit = "bytes"
 		}
@@ -393,6 +395,7 @@ func sourceMetrics(o kernelObject) []Metric {
 	return result
 }
 
+//nolint:gocyclo,cyclop,funlen // Build descriptors and explicit bounded coverage in one pass.
 func (s *snapshot) addObjects(nr *namespaceReader, objects []kernelObject, selected map[string]bool, host bool, at Point) {
 	ifaceIDs := map[int]string{}
 	for _, o := range objects {
@@ -464,6 +467,10 @@ func (s *snapshot) addObjects(nr *namespaceReader, objects []kernelObject, selec
 			src.ServiceDirection = "both"
 			src.Config.Status = wireNotApplicable
 			src.Config.DetailGap = wireNotApplicable
+			if len(o.params) > 0 {
+				src.Config.Status = wirePartial
+				src.Config.DetailGap = "missing_attributes"
+			}
 		} else {
 			src.TCHandle = tcHandle(o.handle)
 			src.TCParent = tcParent(o.parent)

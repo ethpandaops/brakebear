@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/sirupsen/logrus"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -37,12 +38,15 @@ import (
 )
 
 type Health struct {
+	Failed                                                                *prometheus.CounterVec
+	Running, Excluded                                                     prometheus.Gauge
 	Registry                                                              *prometheus.Registry
 	Generated, Dropped, Rejected, Poll, Missed, Reconcile, Breaks         *prometheus.CounterVec
 	ExportErrors                                                          prometheus.Counter
 	QueueRecords, QueueBytes, Active, Unavailable, LastReconcile, Enabled prometheus.Gauge
 }
 
+//nolint:funlen // Register the bounded health vocabulary together.
 func NewHealth() *Health {
 	h := &Health{Registry: prometheus.NewRegistry()}
 	counter := func(name, help string, labels ...string) *prometheus.CounterVec {
@@ -55,6 +59,9 @@ func NewHealth() *Health {
 		h.Registry.MustRegister(g)
 		return g
 	}
+	h.Failed = counter("fatal_failures_total", "Observer components stopped by panic.", "component")
+	h.Running = gauge("running", "Observer sampler is running, zero after fatal failure or stop.")
+	h.Excluded = gauge("excluded_sources", "Sources/interfaces excluded by configured bounds; coverage is incomplete.")
 	h.Generated = counter("generated_total", "New logical records constructed.", "event")
 	h.Dropped = counter("dropped_total", "Unique terminal logical losses, not retries.", "event", "reason")
 	h.Rejected = counter("rejected_submissions_total", "Receiver rejections including context reannouncements.", "event")
@@ -420,6 +427,10 @@ type contextDelivery struct {
 }
 
 type Exporter struct {
+	log           logrus.FieldLogger
+	warnings      warningLimiter
+	onFailure     func()
+	failed        bool
 	contexts      map[string]*contextDelivery
 	activeContext string
 	needsContext  bool
@@ -452,6 +463,7 @@ func NewExporter(host string, t Transport, h *Health) (*Exporter, error) {
 		validator: schema,
 		health:    h,
 		host:      host,
+		log:       logrus.StandardLogger(),
 		timeout:   time.Duration(timeoutMS) * time.Millisecond,
 		wake:      make(chan struct{}, 1),
 		done:      make(chan struct{}),
@@ -474,12 +486,13 @@ func (e *Exporter) encode(event Event) ([]byte, error) {
 	return wire, nil
 }
 
-//nolint:cyclop,funlen // Queue and retained-context bounds are admitted atomically.
+//nolint:cyclop,funlen,gocyclo // Queue and retained-context bounds are admitted atomically.
 func (e *Exporter) Enqueue(event Event, contextEvent Event) bool {
 	e.health.Generated.WithLabelValues(event.EventName).Inc()
 	wire, err := e.encode(event)
 	if err != nil {
 		e.health.Dropped.WithLabelValues(event.EventName, "record_invalid").Inc()
+		e.warnings.warn(e.log, "Observation record validation failed", err)
 		return false
 	}
 	var contextWire []byte
@@ -492,6 +505,10 @@ func (e *Exporter) Enqueue(event Event, contextEvent Event) bool {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.failed {
+		e.health.Dropped.WithLabelValues(event.EventName, "export_failed").Inc()
+		return false
+	}
 	size := len(wire) + len(contextWire)
 	// Owning the immutable context with each queued item guarantees no dangling
 	// queued references. The byte bound includes those copies, not just samples.
@@ -499,10 +516,7 @@ func (e *Exporter) Enqueue(event Event, contextEvent Event) bool {
 	if e.inflight != nil {
 		pending++
 	}
-	if pending >= 128 || e.bytes+size > 16<<20 {
-		e.health.Dropped.WithLabelValues(event.EventName, "queue_full").Inc()
-		return false
-	}
+
 	contextBytes := 0
 	for _, state := range e.contexts {
 		contextBytes += state.bytes
@@ -514,17 +528,28 @@ func (e *Exporter) Enqueue(event Event, contextEvent Event) bool {
 	}
 	if !exists && (len(e.contexts) >= 8 || contextBytes+contextSize > 4<<20) {
 		e.health.Dropped.WithLabelValues(event.EventName, "queue_full").Inc()
+		e.warnings.warn(e.log, "Observation export queue full; samples lost while sampling continues", nil)
 		return false
 	}
 	if !exists {
 		state = &contextDelivery{bytes: contextSize}
 		e.contexts[event.ContextID] = state
 	}
-	state.refs++
 	if event.EventName == ContextEvent {
 		state.generated = true
 		e.activeContext = event.ContextID
+		e.retireContexts(false)
 	}
+	if pending >= 128 || e.bytes+size > 16<<20 {
+		// Retained contexts can still be delivered with subsequent samples; only
+		// retirement makes them a terminal loss. Sample records are never retried.
+		if event.EventName != ContextEvent {
+			e.health.Dropped.WithLabelValues(event.EventName, "queue_full").Inc()
+		}
+		e.warnings.warn(e.log, "Observation export queue full; samples lost while sampling continues", nil)
+		return false
+	}
+	state.refs++
 	e.retireContexts(false)
 	e.queue = append(e.queue, queued{event: event, wire: wire, contextWire: contextWire})
 	e.bytes += size
@@ -554,9 +579,20 @@ func (e *Exporter) Start() {
 	go e.run(ctx)
 }
 
-//nolint:funcorder // Helpers stay beside their state-machine phase.
+//nolint:funcorder,funlen // Keep bounded exporter lifecycle and failure paths together.
 func (e *Exporter) run(ctx context.Context) {
 	defer close(e.done)
+	defer func() {
+		if recover() != nil {
+			e.mu.Lock()
+			e.failed = true
+			e.mu.Unlock()
+			e.log.Error("Observation exporter panicked; observer stopped, shaping unaffected")
+			if e.onFailure != nil {
+				e.onFailure()
+			}
+		}
+	}()
 	lastContext := ""
 	lastContextTime := time.Time{}
 	for {
@@ -657,6 +693,7 @@ func (e *Exporter) send(ctx context.Context, wire []byte, event string, terminal
 			return true
 		}
 		e.health.ExportErrors.Inc()
+		e.warnings.warn(e.log, "Observation export failed; check endpoint/authentication and loss counters", err)
 		e.needsContext = true
 		if !retry || attempt == 2 || ctx.Err() != nil {
 			if terminal {
@@ -682,7 +719,7 @@ func (e *Exporter) Stop() {
 wait:
 	for {
 		e.mu.Lock()
-		empty := len(e.queue) == 0 && e.inflight == nil
+		empty := (len(e.queue) == 0 && e.inflight == nil) || e.failed
 		e.mu.Unlock()
 		if empty {
 			break
@@ -702,6 +739,12 @@ wait:
 		}
 	}
 	e.queue = nil
+	if e.inflight != nil {
+		if e.inflight.event.EventName == SamplesEvent {
+			e.health.Dropped.WithLabelValues(SamplesEvent, wireShutdown).Inc()
+		}
+		e.inflight = nil
+	}
 	e.retireContexts(true)
 	e.bytes = 0
 	e.updateGauges()

@@ -48,7 +48,12 @@ With `collect_only: true`, `docker_containers` shaping configuration is not
 required and the shaping service is never constructed or started. Startup,
 shutdown, reconnects and observation errors cannot delete qdiscs or IFBs. With
 `collect_only: false`, normal shaping config remains required; observation
-initialization failure is logged without stopping the shaper. Observation is off
+configuration/initialization failure is logged without stopping the shaper.
+Malformed observation values are decoded independently of shaping configuration.
+Invalid collect-only settings fail closed; invalid shaping settings still fail.
+A panic in an observer worker stops the observer as a unit, exposes its failed
+health state, and leaves shaping running. It does not resume potentially corrupt
+observer state. Restart is required after a fatal observer failure. Observation is off
 by default. Do not substitute empty shaping rates for collect-only mode.
 
 Set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` and optionally
@@ -81,16 +86,26 @@ to the service set, never arbitrarily divided into BN/EL bytes.
 Persistent namespace-bound netlink sockets read link/class/qdisc counters. Raw
 attribute parsing preserves unavailable statistics instead of turning absent
 kernel fields into zeros. HTB rate/ceil/quantum, FIFO limits and supported netem
-fields come from kernel readback; HTB scheduler ticks are not relabelled as byte
-bursts. Unsupported configuration details remain partial. Recognized u32 prefix
+fields come from kernel readback. `burst_bytes` / `cburst_bytes` reconstruct the
+effective HTB token allowance from rate and scheduler ticks using the Linux
+`/proc/net/psched` scale, rounded down to bytes; they are not original CLI inputs.
+They remain omitted if that scale is unavailable. Link `tx_queue_len_packets`
+reads IFLA_TXQLEN and is distinct from a leaf qdisc's `queue_limit_packets` or
+`queue_limit_bytes`. Implicit/unsupported qdisc limits are not invented from the
+link setting. Unsupported configuration details remain partial. Recognized u32 prefix
 and simple redirect classifiers are recorded; additional matching/action logic
 is explicitly unsupported. Class handles alone never prove restricted/exempt
 ownership. Mapping scope can therefore remain unknown.
 
 A dedicated netlink change subscription invalidates generations on observed
-changes or lost continuity. Reconciliation at most 30 s refreshes Docker and
-configuration snapshots; replacing those readers conservatively starts new
-source generations. Counter decreases invalidate that read rather than yielding
+changes or lost continuity. A periodic 30 s reconciliation checks Docker and configuration snapshots.
+When metadata, descriptors, monitored identity and counters remain unchanged,
+the existing readers and source generations are retained. Actual changes,
+monitor gaps and counter decreases create a new snapshot. A transient read
+failure records an unavailable read; three consecutive failures invalidate that
+namespace and request reopening. Change requests are coalesced with a 1–30 s
+backoff, so persistent churn cannot trigger a 10 Hz Docker rediscovery loop.
+Invalidated sources never produce numeric samples while waiting to reconcile. Counter decreases invalidate that read rather than yielding
 negative/wrapped deltas. Host/provider hidden queues and capacity are not
 observable. Optional provider-cap facts must have units, scope and provenance;
 unknown caps remain unknown.
@@ -111,7 +126,12 @@ explicit. Lossless unsigned quantities are decimal strings in OTLP attributes.
 
 The exporter has 128 pending records and 16 MiB serialized accounting, with at most
 8 distinct referenced contexts and 4 MiB context accounting. It drops newest work
-when full; no unbounded disk spool. Schema/size checks occur off the shaping path.
+when full; no unbounded disk spool. Sampling continues during receiver outages
+and export pressure instead of restarting discovery. Rate-limited warnings
+report export/authentication failures and lost samples, alongside loss counters.
+Source/interface bounds are also explicit in context `excluded_sources` and
+`source_limit`, the `excluded_sources` health gauge and a rate-limited warning;
+narrow the configured selections if any sources are excluded. Schema/size checks occur off the shaping path.
 Each request carries one logical record. Contexts are sent separately before
 samples and reannounced after export failures and at least every 60 seconds. Valid partial acknowledgements are terminal:
 no guessed-subset retries. Rejected submissions and unique sample losses have
@@ -121,7 +141,10 @@ durable ClickHouse storage; downstream collector drops must also be monitored.
 
 ## Rollout and tests
 
-1. Deploy [Xatu ingestion support](https://github.com/ethpandaops/xatu/pull/1008), migrations and queries for both infrastructure events.
+1. Deploy [Xatu ingestion support](https://github.com/ethpandaops/xatu/pull/1019), migrations, server/writer/query support and pilot receivers for both infrastructure events
+   **before enabling any sender**. This includes support for `tx_queue_len_packets`.
+   Older servers can reject a mixed batch containing an unknown infrastructure event;
+   local OTLP acceptance alone is not evidence that downstream storage is ready.
 2. Configure stable host/service identities, selectors and the private OTLP/metrics
    endpoints. Reuse Brakebear's existing permissions; no new cloud credentials.
 3. Enable a 2–4 host pilot. Verify context resolution, expected source coverage,
@@ -142,3 +165,11 @@ for receiver integration testing.
 The separate `testdata/collect-only-smoke.sh` checks the complete daemon startup,
 discovery-failure and shutdown path against pre-existing synthetic shaping. Run
 it only in a disposable container with the built binary mounted at `/brakebear`.
+
+A local Linux/ARM64 Docker microbenchmark measured about 0.151 ms per kernel
+poll for a small disposable namespace (162 KB and 585 allocations per poll).
+A synthetic 64-source sampler measured roughly 0.29–0.47 ms per poll, excluding
+kernel discovery and export. These characterize code paths, not live-host
+CPU/RSS, scheduling interference or worst-case cost. The pilot still needs the
+measurements above. Existing shaping burst/queue defaults are unchanged; their
+possible contribution to observed packet loss needs a separate controlled test.

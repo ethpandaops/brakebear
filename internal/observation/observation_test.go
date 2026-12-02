@@ -2,6 +2,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,12 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/sirupsen/logrus"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -192,15 +195,6 @@ func TestExportFailureTerminatesOnce(t *testing.T) {
 	}
 }
 
-func TestUnavailableDescriptorRemainsMissing(t *testing.T) {
-	o := kernelObject{kind: wireQdisc, values: map[string]kernelValue{}}
-	for _, m := range sourceMetrics(o) {
-		if m.WidthBits != nil || m.Availability != wireNotExposed {
-			t.Fatal("invented available zero")
-		}
-	}
-}
-
 func TestStopBound(t *testing.T) {
 	e, _ := NewExporter("h", &testTransport{}, NewHealth())
 	e.Start()
@@ -251,5 +245,98 @@ func TestRetainedContextTerminalAccounting(t *testing.T) {
 				t.Fatalf("shutdown logical loss %v", got)
 			}
 		})
+	}
+}
+
+func TestQueuePressureRetainsContextForRecovery(t *testing.T) {
+	events := fixtureEvents(t)
+	h := NewHealth()
+	e, err := NewExporter("fixture-host-1", &testTransport{}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Account for a saturated queue without allocating unbounded sample fixtures.
+	e.bytes = 16 << 20
+	if e.Enqueue(events[0], events[0]) {
+		t.Fatal("full queue accepted record")
+	}
+	if len(e.contexts) != 1 || testutil.ToFloat64(h.Dropped.WithLabelValues(ContextEvent, "queue_full")) != 0 {
+		t.Fatal("recoverable context was counted lost")
+	}
+	e.bytes = 0
+	if !e.Enqueue(events[1], events[0]) {
+		t.Fatal("recovery could not reannounce context with sample")
+	}
+	e.Start()
+	e.Stop()
+	if testutil.ToFloat64(h.Dropped.WithLabelValues(ContextEvent, "shutdown")) != 0 {
+		t.Fatal("accepted context counted lost")
+	}
+}
+
+type panicTransport struct{}
+
+func (*panicTransport) Send(context.Context, []byte) (int64, bool, error) {
+	panic("injected transport failure")
+}
+func (*panicTransport) Close() error { return nil }
+func TestExporterPanicContained(t *testing.T) {
+	events := fixtureEvents(t)
+	h := NewHealth()
+	e, err := NewExporter("fixture-host-1", &panicTransport{}, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	e.onFailure = func() { close(stopped) }
+	e.Enqueue(events[0], events[0])
+	e.Start()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("panic not isolated")
+	}
+	e.Stop()
+	if e.Enqueue(events[1], events[0]) {
+		t.Fatal("failed exporter accepted more work")
+	}
+}
+
+func TestHTTPAuthenticationFailureIsVisibleAndRecoveryWorks(t *testing.T) {
+	var recovered atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !recovered.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", server.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf")
+	transport, err := NewTransport()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = transport.Close() }()
+	health := NewHealth()
+	exporter, err := NewExporter("fixture-host-1", transport, health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	log := logrus.New()
+	log.SetOutput(&output)
+	exporter.log = log
+	if exporter.send(context.Background(), nil, SamplesEvent, true) {
+		t.Fatal("401 accepted")
+	}
+	losses := testutil.ToFloat64(health.Dropped.WithLabelValues(SamplesEvent, "export_failed"))
+	if testutil.ToFloat64(health.ExportErrors) != 1 || losses != 1 || !bytes.Contains(output.Bytes(), []byte("401")) {
+		t.Fatal("authentication loss not visible in counters and log")
+	}
+	recovered.Store(true)
+	if !exporter.send(context.Background(), nil, SamplesEvent, true) {
+		t.Fatal("receiver recovery failed")
 	}
 }

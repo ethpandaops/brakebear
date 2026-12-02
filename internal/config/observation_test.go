@@ -1,4 +1,4 @@
-//nolint:paralleltest // LoadConfig uses the existing package-global Viper instance.
+//nolint:paralleltest,lll // Keep configuration fixtures and environment handling serial.
 package config
 
 import (
@@ -8,7 +8,7 @@ import (
 )
 
 func TestCollectOnlyConfigWithoutShapingTargets(t *testing.T) {
-	// Viper's existing global loader is deliberately tested serially.
+	// Exercise the complete file loader.
 	path := filepath.Join(t.TempDir(), "brakebear.yaml")
 	data := `log_level: info
 observation:
@@ -55,5 +55,44 @@ func TestObservationPilotKeepsShaping(t *testing.T) {
 	}
 	if cfg.Observation.Services[1].ContainerName != "execution" || cfg.Observation.HostInterfaces[0] != "ens3" {
 		t.Fatal("exact runtime selectors changed")
+	}
+}
+
+func TestObservationFailureDoesNotInvalidateShaping(t *testing.T) {
+	for _, observation := range []string{
+		"enabled: true\n  host_id: missing-other-fields",
+		"enabled: true\n  services: wrong-type",
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("log_level: info\ndocker_containers:\n  - name: beacon\n    download_rate: 50Mbps\nobservation:\n  "+observation+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ObservationError == nil || len(cfg.DockerContainers) != 1 {
+			t.Fatal("observer failure must be surfaced independently")
+		}
+	}
+}
+
+func TestInvalidCollectOnlyFailsClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("log_level: info\nobservation:\n  enabled: true\n  collect_only: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("invalid collect-only config must fail, never start shaping")
+	}
+}
+
+func TestShapingValidationStillFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("log_level: info\ndocker_containers:\n  - name: beacon\n    download_rate: invalid\nobservation:\n  enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("observer isolation hid invalid shaping")
 	}
 }

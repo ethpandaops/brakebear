@@ -23,17 +23,19 @@ import (
 )
 
 type Runner struct {
-	cfg      Config
-	clock    *Clock
-	process  string
-	health   *Health
-	exporter *Exporter
-	docker   *client.Client
-	cancel   context.CancelFunc
-	done     chan struct{}
-	log      logrus.FieldLogger
-	metrics  *http.Server
-	seq      int64
+	discoverSnapshot func(context.Context) (*snapshot, error)
+	cfg              Config
+	clock            *Clock
+	process          string
+	health           *Health
+	exporter         *Exporter
+	docker           *client.Client
+	cancel           context.CancelFunc
+	done             chan struct{}
+	log              logrus.FieldLogger
+	warnings         warningLimiter
+	metrics          *http.Server
+	seq              int64
 }
 
 func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, error) {
@@ -68,12 +70,15 @@ func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, er
 		done:     make(chan struct{}),
 		log:      log,
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
 	if cfg.MetricsAddress == "" {
 		cfg.MetricsAddress = "127.0.0.1:9106"
 	}
 	if cfg.MetricsAddress != "" {
 		listener, e := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddress)
 		if e != nil {
+			cancel()
 			_ = cli.Close()
 			_ = transport.Close()
 			return nil, fmt.Errorf("Start: %w", e)
@@ -81,17 +86,18 @@ func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, er
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", promhttp.HandlerFor(h.Registry, promhttp.HandlerOpts{}))
 		r.metrics = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go func() {
+		go r.guarded("metrics", func() {
 			if e := r.metrics.Serve(listener); e != nil && !errors.Is(e, http.ErrServerClosed) {
 				log.WithError(e).Warn("Observation metrics stopped")
 			}
-		}()
+		})
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	r.cancel = cancel
 	h.Enabled.Set(1)
+	h.Running.Set(1)
+	exporter.log = log
+	exporter.onFailure = func() { r.fail("exporter") }
 	exporter.Start() //nolint:contextcheck // Exporter has its own bounded shutdown-flush context.
-	go r.run(runCtx)
+	go r.guarded("sampler", func() { r.run(runCtx) })
 	return r, nil
 }
 
@@ -109,6 +115,7 @@ func (r *Runner) Stop() {
 		_ = r.metrics.Shutdown(ctx)
 	}
 	r.health.Enabled.Set(0)
+	r.health.Running.Set(0)
 }
 
 func (r *Runner) event(name, cid string, data any, point Point) Event {
@@ -134,7 +141,8 @@ func (r *Runner) run(ctx context.Context) {
 	var current *snapshot
 	var contextEvent Event
 	var window *windowBuffer
-	var nextDiscovery int64
+	var nextDiscovery, lastDiscovery int64
+	retryDelay := WindowNS
 	previousID := ""
 	defer func() {
 		if current != nil {
@@ -146,60 +154,80 @@ func (r *Runner) run(ctx context.Context) {
 	}()
 	for ctx.Err() == nil {
 		now := r.clock.Mono()
-		if current == nil || now >= nextDiscovery {
-			if current != nil {
-				if window != nil {
-					r.flush(window, current, contextEvent, now, r.clock.Point())
-					window = nil
-				}
-				current.Close()
-				current = nil
-			}
+		if now >= nextDiscovery {
 			discoverCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			s, err := discover(discoverCtx, r.cfg, r.clock, r.process, r.docker)
+			discoverFn := r.discoverSnapshot
+			if discoverFn == nil {
+				discoverFn = func(c context.Context) (*snapshot, error) { return discover(c, r.cfg, r.clock, r.process, r.docker) }
+			}
+			s, err := discoverFn(discoverCtx)
 			cancel()
+			lastDiscovery = r.clock.Mono()
 			if err != nil {
 				r.health.Reconcile.WithLabelValues("error").Inc()
-				r.log.WithError(err).Warn("Observation discovery unavailable")
-				if !sleep(ctx, time.Second) {
-					return
+				// Failed inventory refresh cannot establish continued service ownership.
+				if current != nil {
+					for _, nr := range current.readers {
+						nr.invalid = true
+					}
 				}
-				continue
-			}
-			if previousID != "" {
-				s.data.PreviousContextID = previousID
-				for i := range s.data.Sources {
-					s.data.Sources[i].ContinuityReason = "read_gap_uncertain"
+				r.warnings.warn(r.log, "Observation discovery unavailable", err)
+				nextDiscovery = lastDiscovery + retryDelay
+				retryDelay = min(retryDelay*2, 30*WindowNS)
+			} else {
+				unchanged := reconcileSnapshot(current, s)
+				if unchanged {
+					s.Close()
+				} else {
+					if current != nil {
+						if window != nil {
+							r.flush(window, current, contextEvent, now, r.clock.Point())
+							window = nil
+						}
+						current.Close()
+					}
+					if previousID != "" {
+						s.data.PreviousContextID = previousID
+						for i := range s.data.Sources {
+							s.data.Sources[i].ContinuityReason = "read_gap_uncertain"
+						}
+					}
+					cid := uuidString()
+					contextEvent = r.event(ContextEvent, cid, s.data, s.data.ObservedAt)
+					// Export pressure must not stop discovery or kernel sampling. Samples
+					// retain this context and reannounce it when the exporter recovers.
+					r.exporter.Enqueue(contextEvent, contextEvent)
+					previousID, current = cid, s
+					if r.cfg.ContextOutput != "" {
+						raw, e := json.MarshalIndent(contextEvent, "", "  ")
+						if e == nil {
+							e = os.WriteFile(r.cfg.ContextOutput, append(raw, '\n'), 0o600)
+						}
+						if e != nil {
+							r.warnings.warn(r.log, "Observation diagnostic context could not be written", e)
+						}
+					}
 				}
-			}
-			cid := uuidString()
-			contextEvent = r.event(ContextEvent, cid, s.data, s.data.ObservedAt)
-			if !r.exporter.Enqueue(contextEvent, contextEvent) {
-				s.Close()
-				if !sleep(ctx, time.Second) {
-					return
+				nextDiscovery = lastDiscovery + 30*WindowNS
+				r.health.Active.Set(float64(len(current.data.Sources)))
+				r.health.Excluded.Set(float64(current.data.Coverage.ExcludedSources))
+				if current.data.Coverage.ExcludedSources > 0 {
+					r.warnings.warn(r.log, "Observation selection truncated; narrow configured interfaces/services",
+						fmt.Errorf("%d excluded sources", current.data.Coverage.ExcludedSources))
 				}
-				continue
-			}
-			previousID = cid
-			current = s
-			nextDiscovery = r.clock.Mono() + 30*WindowNS
-			if r.cfg.ContextOutput != "" {
-				raw, e := json.MarshalIndent(contextEvent, "", "  ")
-				if e == nil {
-					e = os.WriteFile(r.cfg.ContextOutput, append(raw, '\n'), 0o600)
+				r.health.LastReconcile.Set(float64(time.Now().Unix()))
+				result := "ok"
+				if current.data.Coverage.NamespaceDiscovery != wireComplete {
+					result = wirePartial
 				}
-				if e != nil {
-					r.log.WithError(e).Warn("Observation diagnostic context could not be written")
-				}
+				r.health.Reconcile.WithLabelValues(result).Inc()
 			}
-			r.health.Active.Set(float64(len(s.data.Sources)))
-			r.health.LastReconcile.Set(float64(time.Now().Unix()))
-			result := "ok"
-			if s.data.Coverage.NamespaceDiscovery != wireComplete {
-				result = wirePartial
+		}
+		if current == nil {
+			if !sleep(ctx, time.Duration(nextDiscovery-r.clock.Mono())) {
+				return
 			}
-			r.health.Reconcile.WithLabelValues(result).Inc()
+			continue
 		}
 		// Tick alignment is monotonic process origin, not ticker-creation time.
 		next := (r.clock.Mono()/TickNS + 1) * TickNS
@@ -227,8 +255,15 @@ func (r *Runner) run(ctx context.Context) {
 			window.observations = append(window.observations, o)
 		}
 		if changed {
+			r.warnings.warn(r.log, "Observation sources invalidated; rediscovery is rate-limited", nil)
 			r.health.Breaks.WithLabelValues(wireOther).Inc()
-			nextDiscovery = 0
+			// Coalesce repeated notifications and exponentially back off churn.
+			if nextDiscovery == lastDiscovery+30*WindowNS {
+				nextDiscovery = max(r.clock.Mono(), lastDiscovery+retryDelay)
+				retryDelay = min(retryDelay*2, 30*WindowNS)
+			}
+		} else if r.clock.Mono()-lastDiscovery >= 30*WindowNS {
+			retryDelay = WindowNS
 		}
 	}
 }
@@ -262,6 +297,7 @@ func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
 		wg.Add(1)
 		go func(nr *namespaceReader) {
 			defer wg.Done()
+			defer r.recoverWorker("namespace reader")
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -273,6 +309,7 @@ func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
 			}
 			start := r.clock.Mono()
 			changed, monitorErr := nr.reader.Changed()
+			changed = changed || nr.invalid
 			var objects []kernelObject
 			var err error
 			if !changed && monitorErr == nil {
@@ -291,7 +328,14 @@ func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
 				if errors.Is(err, unix.EAGAIN) {
 					status = "timeout"
 				}
-				result.changed = true
+				nr.readFailures++
+				// A single delayed/interrupted dump is not a topology change.
+				// Reopen after persistent failures, at the bounded discovery cadence.
+				if nr.readFailures >= 3 {
+					result.changed = true
+				}
+			} else {
+				nr.readFailures = 0
 			}
 			if changed {
 				status = wireSourceUnavailable
@@ -323,7 +367,7 @@ func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
 				}
 				if o.Status == "ok" {
 					for _, m := range src.Metrics {
-						if m.Kind == "counter" && m.Availability == wireAvailable &&
+						if m.Kind == wireCounter && m.Availability == wireAvailable &&
 							current.values[m.Name].value < old.values[m.Name].value {
 							o.Status = wireSourceUnavailable
 							result.changed = true
@@ -351,6 +395,9 @@ func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
 				}
 				r.health.Poll.WithLabelValues(src.Kind, o.Status).Inc()
 				result.observations = append(result.observations, o)
+			}
+			if result.changed {
+				nr.invalid = true
 			}
 			results <- result
 		}(reader)

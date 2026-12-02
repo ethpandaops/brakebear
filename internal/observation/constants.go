@@ -44,3 +44,10 @@ const (
 )
 
 const wireShutdown = "shutdown"
+
+const (
+	wireRXBytes = "rx_bytes"
+	wireCounter = "counter"
+	wirePFIFO   = "pfifo"
+	wireBFIFO   = "bfifo"
+)

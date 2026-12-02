@@ -617,6 +617,7 @@
             "burst_bytes",
             "cburst_bytes",
             "queue_limit_packets",
+            "tx_queue_len_packets",
             "queue_limit_bytes",
             "netem_delay_ns",
             "netem_jitter_ns",

@@ -96,7 +96,7 @@ func TestU32PrefixAndExtraChecks(t *testing.T) {
 	}
 }
 
-//nolint:gocognit,gocyclo,cyclop,funlen // Keep the bounded wire/lifecycle transition and its failure paths together.
+//nolint:gocognit,gocyclo,cyclop,funlen,maintidx,lll // Keep the bounded wire/lifecycle transition and its failure paths together.
 func TestKernelReadOnlyAndCapture(t *testing.T) {
 	if os.Getenv("BRAKEBEAR_LINUX_INTEGRATION") != "1" {
 		t.Skip("requires disposable Linux container with NET_ADMIN,SYS_ADMIN and iproute2")
@@ -127,11 +127,11 @@ func TestKernelReadOnlyAndCapture(t *testing.T) {
 		return string(b)
 	}
 	command("ip", wireLink, "add", "bbtest", "type", "dummy")
-	command("ip", wireLink, "set", "bbtest", "up")
+	command("ip", wireLink, "set", "bbtest", "txqueuelen", "32", "up")
 	command("tc", wireQdisc, "add", "dev", "bbtest", "root", "handle", "1:", wireHtb, "default", "1")
-	command("tc", wireClass, "add", "dev", "bbtest", "parent", "1:", "classid", "1:1", wireHtb, "rate", "10mbit", "ceil", "20mbit")
+	command("tc", wireClass, "add", "dev", "bbtest", "parent", "1:", "classid", "1:1", wireHtb, "rate", "10mbit", "ceil", "20mbit", "burst", "8000b", "cburst", "16000b")
 	command("tc", wireClass, "add", "dev", "bbtest", "parent", "1:", "classid", "1:2", wireHtb, "rate", "100mbit")
-	command("tc", wireQdisc, "add", "dev", "bbtest", "parent", "1:1", "handle", "10:", "pfifo", "limit", "20")
+	command("tc", wireQdisc, "add", "dev", "bbtest", "parent", "1:1", "handle", "10:", wirePFIFO, "limit", "20")
 	command(
 		"tc",
 		"filter",
@@ -175,6 +175,19 @@ func TestKernelReadOnlyAndCapture(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing exact rate: %+v", objects)
+	}
+	readback := map[string]string{}
+	for _, o := range objects {
+		if o.kind == wireClass && o.handle == 0x10001 || o.kind == wireLink || o.kind == wireQdisc && o.tcKind == wirePFIFO {
+			for _, p := range o.params {
+				readback[p.Name] = p.Value
+			}
+		}
+	}
+	for name, want := range map[string]string{"burst_bytes": "8000", "cburst_bytes": "16000", "queue_limit_packets": "20", "tx_queue_len_packets": "32"} {
+		if readback[name] != want {
+			t.Fatalf("%s readback=%s want=%s", name, readback[name], want)
+		}
 	}
 	clock := NewClock()
 	cfg := Config{
@@ -311,7 +324,7 @@ func TestDiscoverySharedNamespaceAndRuntimeImage(t *testing.T) {
 		CollectOnly:    true,
 		HostID:         "fixture-host",
 		Network:        "fixture-net",
-		Revision:       "fixture",
+		Revision:       fixtureName,
 		SelfContainer:  wireBeacon,
 		HostNamespace:  "/proc/1/ns/net",
 		HostInterfaces: []string{fixtureInterface},
@@ -365,5 +378,40 @@ func TestDiscoverySharedNamespaceAndRuntimeImage(t *testing.T) {
 	}
 	if _, err = validateRecord(validator, event); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnavailableDescriptorRemainsMissing(t *testing.T) {
+	o := kernelObject{kind: wireQdisc, values: map[string]kernelValue{}}
+	for _, m := range sourceMetrics(o) {
+		if m.WidthBits != nil || m.Availability != wireNotExposed {
+			t.Fatal("invented available zero")
+		}
+	}
+}
+
+func BenchmarkKernelPoll(b *testing.B) {
+	if os.Getenv("BRAKEBEAR_LINUX_INTEGRATION") != "1" {
+		b.Skip("disposable Linux namespace required")
+	}
+	reader, err := openKernel("/proc/self/ns/net")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer reader.Close()
+	objects, err := reader.Read(time.Now().Add(time.Second))
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := NewClock()
+	s := sampleSnapshot(c, &fakeReader{objects: objects})
+	s.readers[0].reader = reader
+	r := &Runner{clock: c, health: NewHealth(), log: logrus.New()}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, changed := r.poll(b.Context(), s); changed {
+			b.Fatal("kernel polling lost continuity; benchmark invalid")
+		}
 	}
 }
