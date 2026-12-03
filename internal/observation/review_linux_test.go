@@ -259,9 +259,14 @@ func TestUnchangedRefreshKeepsSnapshotAndRepeatsSparseSeries(t *testing.T) {
 		}
 	}
 	f.changed = true
-	h.collect(t)
-	if !s.readers[0].invalid {
-		t.Fatal("netlink change notification ignored")
+	f.objects = []kernelObject{linkObject(25)}
+	if p := pointFor(t, h.collect(t)["brakebear.link.io"], testNamespace, directionReceive); p.Value != 25 || s.readers[0].invalid {
+		t.Fatal("a change notification with unchanged objects must keep sampling")
+	}
+	select {
+	case <-h.runner.invalidate:
+	default:
+		t.Fatal("a change notification must request reconciliation")
 	}
 }
 

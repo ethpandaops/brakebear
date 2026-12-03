@@ -18,9 +18,7 @@ type kernelReading interface {
 func continuousReaders(old, fresh *snapshot) map[string]bool {
 	result := map[string]bool{}
 	for _, nr := range old.readers {
-		if changed, err := nr.reader.Changed(); changed || err != nil {
-			nr.invalid = true
-		}
+		_, _ = nr.reader.Changed()
 		if nr.invalid {
 			continue
 		}

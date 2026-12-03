@@ -69,16 +69,25 @@ func (r *kernelReader) Changed() (bool, error) {
 	for range 64 {
 		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil {
-			return true, fmt.Errorf("Changed: %w", err)
+			return true, fmt.Errorf("Changed: poll: %w", err)
 		}
 		if n == 0 {
 			return changed, nil
 		}
+		if fds[0].Revents&unix.POLLIN == 0 {
+			return true, fmt.Errorf("Changed: poll revents %#x", fds[0].Revents)
+		}
 		_ = r.monitor.SetReceiveTimeout(&unix.Timeval{Usec: 1000})
 		messages, _, err := r.monitor.Receive()
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			continue
+		}
 		if err != nil {
-			return true, fmt.Errorf("Changed: %w", err)
+			return true, fmt.Errorf("Changed: receive: %w", err)
 		}
 		for _, m := range messages {
 			if m.Header.Type == unix.NLMSG_OVERRUN {
@@ -127,6 +136,9 @@ func (r *kernelReader) dumpAt(kind, index int, parent uint32, deadline time.Time
 		tv = unix.NsecToTimeval(remaining.Nanoseconds())
 		_ = r.socket.SetReceiveTimeout(&tv)
 		messages, from, err := r.socket.Receive()
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("dumpAt: %w", err)
 		}

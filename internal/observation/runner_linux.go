@@ -35,8 +35,8 @@ const (
 )
 
 type health struct {
-	readFailures, invalidations, skipped, reconciliations, failures, clockSteps, exportFailures metric.Int64Counter
-	readDuration                                                                                metric.Float64Histogram
+	readFailures, invalidations, notifications, skipped, reconciliations, failures, clockSteps, exportFailures metric.Int64Counter
+	readDuration                                                                                               metric.Float64Histogram
 }
 
 type Runner struct {
@@ -118,6 +118,7 @@ func newHealth(ctx context.Context, m metric.Meter) health {
 	h := health{
 		readFailures:    counter("brakebear.observer.read.failures", "{read}"),
 		invalidations:   counter("brakebear.observer.invalidations", "{invalidation}"),
+		notifications:   counter("brakebear.observer.change_notifications", "{notification}"),
 		skipped:         counter("brakebear.observer.collections.skipped", "{collection}"),
 		reconciliations: counter("brakebear.observer.reconciliations", "{reconciliation}"),
 		failures:        counter("brakebear.observer.failures", "{failure}"),
@@ -362,6 +363,10 @@ func (r *Runner) invalidateReader(ctx context.Context, nr *namespaceReader, reas
 	}
 	nr.invalid = true
 	r.health.invalidations.Add(ctx, 1, metric.WithAttributes(attribute.String("brakebear.invalidation.reason", reason)))
+	r.requestReconcile()
+}
+
+func (r *Runner) requestReconcile() {
 	select {
 	case r.invalidate <- struct{}{}:
 	default:
@@ -390,10 +395,12 @@ func (r *Runner) trackSchedule(ctx context.Context, now time.Time) {
 }
 
 type namespaceRead struct {
-	objects  map[string]kernelObject
-	err      error
-	reason   string
-	panicked bool
+	objects    map[string]kernelObject
+	err        error
+	reason     string
+	notified   bool
+	monitorErr error
+	panicked   bool
 }
 
 func (r *Runner) read(ctx context.Context, nr *namespaceReader) namespaceRead {
@@ -407,20 +414,12 @@ func (r *Runner) read(ctx context.Context, nr *namespaceReader) namespaceRead {
 }
 
 func readNamespace(nr *namespaceReader, start time.Time) namespaceRead {
-	var result namespaceRead
-	changed, monitorErr := nr.reader.Changed()
-	if monitorErr != nil {
-		return namespaceRead{reason: "monitor_error"}
-	}
-	if changed {
-		return namespaceRead{reason: "change"}
-	}
+	before, beforeErr := nr.reader.Changed()
 	objects, err := nr.reader.Read(start.Add(readTimeout))
-	if after, afterErr := nr.reader.Changed(); after || afterErr != nil {
-		return namespaceRead{reason: "change"}
-	}
+	after, afterErr := nr.reader.Changed()
+	result := namespaceRead{notified: before || after, monitorErr: errors.Join(beforeErr, afterErr), err: err}
 	if err != nil {
-		return namespaceRead{err: err}
+		return result
 	}
 	result.objects = map[string]kernelObject{}
 	for _, o := range objects {
@@ -431,12 +430,25 @@ func readNamespace(nr *namespaceReader, start time.Time) namespaceRead {
 		previous := nr.objects[src.key]
 		switch {
 		case !ok || !sameObject(previous, current):
-			return namespaceRead{reason: "object_changed"}
+			result.reason = "object_changed"
 		case decreased(previous, current):
-			return namespaceRead{reason: "counter_decrease"}
+			result.reason = "counter_decrease"
 		}
 	}
 	return result
+}
+
+func (r *Runner) noteChanges(ctx context.Context, read namespaceRead) {
+	if !read.notified && read.monitorErr == nil {
+		return
+	}
+	result := "change"
+	if read.monitorErr != nil {
+		result = "monitor_error"
+		r.warnings.warn(r.log, "Observation change monitor lost notifications; reconciling", read.monitorErr)
+	}
+	r.health.notifications.Add(ctx, 1, metric.WithAttributes(attribute.String("brakebear.notification.result", result)))
+	r.requestReconcile()
 }
 
 func readError(err error) string {
@@ -468,6 +480,9 @@ func (r *Runner) collect(ctx context.Context, s *snapshot, b *batch) bool {
 	wg.Wait()
 	for i, nr := range s.readers {
 		read := reads[i]
+		if !nr.invalid && !read.panicked {
+			r.noteChanges(ctx, read)
+		}
 		switch {
 		case nr.invalid:
 		case read.panicked:

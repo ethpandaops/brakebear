@@ -73,10 +73,13 @@ share one timestamp. A namespace whose read fails, times out or is invalidated
 emits no points for that collection; absence means "not observed", never zero.
 Kernel statistics that an object does not expose are absent, not zero.
 
-A netlink change subscription, a counter decrease, a changed qdisc/class
-identity or three consecutive read failures invalidate that namespace. Docker
-and kernel state are reconciled every 30 s and after invalidations, with a
-1–30 s backoff so churn cannot cause a rediscovery loop. Series whose namespace
+Every read compares each source with the previous read. A missing object, a
+changed qdisc/class identity or options, a counter decrease, three consecutive
+read failures or a failed Docker inventory invalidate that namespace until it is
+reconciled. Netlink change notifications, including lost ones, only request a
+reconciliation; sampling continues while the per-read checks pass. Docker and
+kernel state are reconciled every 30 s and after invalidations or notifications,
+with a 1–30 s backoff so churn cannot cause a rediscovery loop. Series whose namespace
 stayed continuous keep their start time; every other series gets a new start
 time at its first point after reconciliation. Container recreation creates a new
 namespace ID and therefore new series.
@@ -147,7 +150,9 @@ only a few resource attributes still store host and provider facts.
 Observer health, cumulative from process start:
 `brakebear.observer.read.failures` (`error.type`: `timeout`, `partial_dump`,
 `read_error`), `brakebear.observer.invalidations`
-(`brakebear.invalidation.reason`), `brakebear.observer.collections.skipped`
+(`brakebear.invalidation.reason`), `brakebear.observer.change_notifications`
+(`brakebear.notification.result`: `change`, `monitor_error`),
+`brakebear.observer.collections.skipped`
 (collections later than one interval), `brakebear.observer.reconciliations`
 (`brakebear.reconciliation.result`), `brakebear.observer.clock_steps`,
 `brakebear.observer.export.failures`, `brakebear.observer.failures` and the
