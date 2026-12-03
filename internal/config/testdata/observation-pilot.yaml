@@ -1,0 +1,32 @@
+log_level: info
+docker_containers:
+- name: execution
+  download_rate: 1000Mbps
+  upload_rate: 1000Mbps
+  exclusions:
+    private-networks: true
+    docker-networks:
+      names:
+      - '*'
+- name: beacon
+  download_rate: 1000Mbps
+  upload_rate: 1000Mbps
+  exclusions:
+    private-networks: true
+    docker-networks:
+      names:
+      - '*'
+observation:
+  enabled: true
+  collect_only: false
+  self_container: brakebear
+  host_namespace: /proc/1/ns/net
+  host_interfaces:
+  - ens3
+  services:
+  - id: beacon
+    container_name: beacon
+    interfaces: []
+  - id: execution
+    container_name: execution
+    interfaces: []

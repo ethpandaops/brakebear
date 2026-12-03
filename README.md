@@ -217,3 +217,7 @@ docker run --rm --name=demo -it alpine sh -c "ping -6 google.com" # IPv6
 ## License
 
 This project is licensed under the [GNU GPL-3.0](LICENSE).
+
+## Network observation
+
+Optional passive bandwidth/queue collection is described in [network observation](NETWORK_OBSERVATION.md).

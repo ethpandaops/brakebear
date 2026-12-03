@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/ethpandaops/brakebear/internal/observation"
 	"github.com/ethpandaops/brakebear/internal/types"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
@@ -13,6 +14,8 @@ import (
 
 // Config represents the main configuration structure for BrakeBear
 type Config struct {
+	Observation      observation.Config `mapstructure:"-"`
+	ObservationError error              `mapstructure:"-"`
 	// LogLevel specifies the logging level (debug, info, warn, error)
 	LogLevel string `mapstructure:"log_level"`
 	// DockerContainers contains the list of container configurations
@@ -94,6 +97,8 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("configuration file not found: %s", path)
 	}
 
+	viper := viper.New()
+	viper.AutomaticEnv()
 	viper.SetConfigFile(path)
 	viper.SetConfigType("yaml")
 
@@ -109,6 +114,19 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to unmarshal configuration: %w", err)
 	}
 
+	// Decode optional observation separately: a malformed observer must not
+	// stop an otherwise valid shaper. Collect-only intent fails closed.
+	if sub := viper.Sub("observation"); sub != nil {
+		config.ObservationError = sub.Unmarshal(&config.Observation)
+		if config.ObservationError != nil && sub.IsSet("collect_only") && sub.Get("collect_only") != false {
+			return nil, fmt.Errorf("invalid collect-only observation: %w", config.ObservationError)
+		}
+	} else if viper.IsSet("observation") {
+		config.ObservationError = errors.New("observation must be a mapping")
+	}
+	if config.ObservationError == nil {
+		config.ObservationError = config.Observation.Validate()
+	}
 	// Validate the configuration
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
@@ -132,7 +150,15 @@ func (c *Config) Validate() error {
 	}
 
 	// Validate that we have at least one container
-	if len(c.DockerContainers) == 0 {
+	if c.Observation.CollectOnly {
+		if c.ObservationError != nil {
+			return fmt.Errorf("observation config: %w", c.ObservationError)
+		}
+		if err := c.Observation.Validate(); err != nil {
+			return fmt.Errorf("observation config: %w", err)
+		}
+	}
+	if len(c.DockerContainers) == 0 && !c.Observation.CollectOnly {
 		return errors.New("at least one docker container must be configured")
 	}
 
