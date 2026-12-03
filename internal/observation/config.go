@@ -3,13 +3,17 @@ package observation
 import (
 	"errors"
 	"strings"
+	"time"
 )
+
+const defaultSampleInterval = 100 * time.Millisecond
 
 // Config is intentionally independent from shaping configuration. Merely setting
 // empty shaping limits is NOT collect-only: it can delete existing qdiscs.
 type Config struct {
 	Enabled        bool            `mapstructure:"enabled"`
 	CollectOnly    bool            `mapstructure:"collect_only"`
+	SampleInterval time.Duration   `mapstructure:"sample_interval"`
 	SelfContainer  string          `mapstructure:"self_container"`
 	HostNamespace  string          `mapstructure:"host_namespace"`
 	HostInterfaces []string        `mapstructure:"host_interfaces"`
@@ -44,8 +48,8 @@ func (c Config) Validate() error {
 		}
 		return nil
 	}
-	if len(c.Services) > 16 || len(c.HostInterfaces) > 16 || len(c.ProviderCaps) > 8 {
-		return errors.New("observation selection exceeds bounds")
+	if err := c.validateBounds(); err != nil {
+		return err
 	}
 	if len(c.Services) == 0 && len(c.HostInterfaces) == 0 {
 		return errors.New("observation requires selected services or host interfaces")
@@ -96,6 +100,23 @@ func (p ProviderCap) validate() error {
 	}
 	if p.BPS == 0 || p.Meaning == "" || p.Scope == "" || p.SourceRef == "" {
 		return errors.New("provider cap needs bps, meaning, scope and source_ref")
+	}
+	return nil
+}
+
+func (c Config) sampleInterval() time.Duration {
+	if c.SampleInterval == 0 {
+		return defaultSampleInterval
+	}
+	return c.SampleInterval
+}
+
+func (c Config) validateBounds() error {
+	if c.SampleInterval != 0 && (c.SampleInterval < 10*time.Millisecond || c.SampleInterval > time.Minute) {
+		return errors.New("sample_interval must be between 10ms and 1m")
+	}
+	if len(c.Services) > 16 || len(c.HostInterfaces) > 16 || len(c.ProviderCaps) > 8 {
+		return errors.New("observation selection exceeds bounds")
 	}
 	return nil
 }

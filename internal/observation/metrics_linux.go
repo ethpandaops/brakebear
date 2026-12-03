@@ -63,8 +63,15 @@ func scope() instrumentation.Scope {
 
 type batch struct {
 	time    time.Time
+	epoch   time.Time
+	fresh   time.Time
+	points  int
 	order   []string
 	metrics map[string]*metricdata.Metrics
+}
+
+func newBatch(now, epoch time.Time) *batch {
+	return &batch{time: now, epoch: epoch, fresh: now, metrics: map[string]*metricdata.Metrics{}}
 }
 
 func (b *batch) metric(name, unit string, empty metricdata.Aggregation) *metricdata.Metrics {
@@ -74,6 +81,7 @@ func (b *batch) metric(name, unit string, empty metricdata.Aggregation) *metricd
 		b.metrics[name] = m
 		b.order = append(b.order, name)
 	}
+	b.points++
 	return m
 }
 
@@ -83,6 +91,46 @@ func (b *batch) list() []metricdata.Metrics {
 		out = append(out, *b.metrics[name])
 	}
 	return out
+}
+
+func (b *batch) merge(from *batch) {
+	for _, name := range from.order {
+		src := from.metrics[name]
+		b.points += pointCount(src.Data)
+		dst, ok := b.metrics[name]
+		if !ok {
+			m := *src
+			b.metrics[name] = &m
+			b.order = append(b.order, name)
+			continue
+		}
+		switch d := dst.Data.(type) {
+		case metricdata.Sum[int64]:
+			s, _ := src.Data.(metricdata.Sum[int64])
+			d.DataPoints = append(d.DataPoints, s.DataPoints...)
+			dst.Data = d
+		case metricdata.Gauge[int64]:
+			g, _ := src.Data.(metricdata.Gauge[int64])
+			d.DataPoints = append(d.DataPoints, g.DataPoints...)
+			dst.Data = d
+		case metricdata.Gauge[float64]:
+			g, _ := src.Data.(metricdata.Gauge[float64])
+			d.DataPoints = append(d.DataPoints, g.DataPoints...)
+			dst.Data = d
+		}
+	}
+}
+
+func pointCount(data metricdata.Aggregation) int {
+	switch d := data.(type) {
+	case metricdata.Sum[int64]:
+		return len(d.DataPoints)
+	case metricdata.Gauge[int64]:
+		return len(d.DataPoints)
+	case metricdata.Gauge[float64]:
+		return len(d.DataPoints)
+	}
+	return 0
 }
 
 func pointValue(v uint64) (int64, bool) {
@@ -106,21 +154,30 @@ func (b *batch) sum(name, unit string, start time.Time, value uint64, attrs attr
 func (b *batch) gaugeInt(name, unit string, value int64, attrs attribute.Set) {
 	m := b.metric(name, unit, metricdata.Gauge[int64]{})
 	data, _ := m.Data.(metricdata.Gauge[int64])
-	data.DataPoints = append(data.DataPoints, metricdata.DataPoint[int64]{Attributes: attrs, Time: b.time, Value: value})
+	data.DataPoints = append(data.DataPoints, metricdata.DataPoint[int64]{Attributes: attrs, StartTime: b.epoch, Time: b.time, Value: value})
 	m.Data = data
 }
 
 func (b *batch) gaugeFloat(name, unit string, value float64, attrs attribute.Set) {
 	m := b.metric(name, unit, metricdata.Gauge[float64]{})
 	data, _ := m.Data.(metricdata.Gauge[float64])
-	data.DataPoints = append(data.DataPoints, metricdata.DataPoint[float64]{Attributes: attrs, Time: b.time, Value: value})
+	data.DataPoints = append(data.DataPoints, metricdata.DataPoint[float64]{Attributes: attrs, StartTime: b.epoch, Time: b.time, Value: value})
 	m.Data = data
 }
 
-func (b *batch) source(src *source, o kernelObject) {
-	if src.start.IsZero() {
-		src.start = b.time
+func (src *source) startOf(value string, now time.Time) time.Time {
+	if src.starts == nil {
+		src.starts = map[string]time.Time{}
 	}
+	start, ok := src.starts[value]
+	if !ok {
+		start = now
+		src.starts[value] = start
+	}
+	return start
+}
+
+func (b *batch) source(src *source, o kernelObject) {
 	if src.kind == kindLink {
 		b.link(src, o)
 	} else {
@@ -135,10 +192,10 @@ func (b *batch) source(src *source, o kernelObject) {
 func (b *batch) link(src *source, o kernelObject) {
 	for _, c := range linkCounters {
 		if v, ok := o.values[c.rx]; ok {
-			b.sum(c.metric, c.unit, src.start, v, src.rx)
+			b.sum(c.metric, c.unit, src.startOf(c.rx, b.fresh), v, src.rx)
 		}
 		if v, ok := o.values[c.tx]; ok {
-			b.sum(c.metric, c.unit, src.start, v, src.tx)
+			b.sum(c.metric, c.unit, src.startOf(c.tx, b.fresh), v, src.tx)
 		}
 	}
 }
@@ -147,7 +204,7 @@ func (b *batch) tc(src *source, o kernelObject) {
 	prefix := "brakebear." + src.kind + "."
 	for _, c := range tcCounters {
 		if v, ok := o.values[c.value]; ok {
-			b.sum(prefix+c.metric, c.unit, src.start, v, src.attrs)
+			b.sum(prefix+c.metric, c.unit, src.startOf(c.value, b.fresh), v, src.attrs)
 		}
 	}
 	for _, g := range tcGauges {

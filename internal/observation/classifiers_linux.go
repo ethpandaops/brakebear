@@ -45,10 +45,7 @@ func (s *snapshot) readClassifiers(nr *namespaceReader, objects []kernelObject, 
 				continue
 			}
 			classifiers++
-			direction := directionTransmit
-			if root.handle>>16 == 0xffff {
-				direction = directionReceive
-			}
+			direction := trafficDirection(ifc.scope, root.tcKind)
 			status := statusComplete
 			attrs := append(slices.Clone(ifc.attrs),
 				attribute.String("brakebear.classifier.parent", tcHandle(root.handle)),
@@ -86,7 +83,7 @@ func (s *snapshot) readClassifiers(nr *namespaceReader, objects []kernelObject, 
 			}
 			attrs = append(attrs, attribute.String("brakebear.classifier.status", status))
 			if len(rules) == 0 {
-				s.info = append(s.info, infoPoint{"brakebear.classifier.info", attribute.NewSet(attrs...)})
+				s.info = append(s.info, infoPoint{metricClassifierInfo, attribute.NewSet(attrs...)})
 			}
 			for i, r := range rules {
 				point := append(slices.Clone(attrs),
@@ -102,7 +99,7 @@ func (s *snapshot) readClassifiers(nr *namespaceReader, objects []kernelObject, 
 						point = append(point, attribute.String(key, value))
 					}
 				}
-				s.info = append(s.info, infoPoint{"brakebear.classifier.info", attribute.NewSet(point...)})
+				s.info = append(s.info, infoPoint{metricClassifierInfo, attribute.NewSet(point...)})
 			}
 		}
 	}

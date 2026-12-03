@@ -4,20 +4,18 @@
 package observation
 
 import (
+	"context"
 	"encoding/binary"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	dockertypes "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
@@ -26,6 +24,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"golang.org/x/sys/unix"
 )
+
+const dummyInterface = "bbtest"
 
 func rtAttr(kind int, b []byte) []byte { return nl.NewRtAttr(kind, b).Serialize() }
 
@@ -117,19 +117,19 @@ func TestKernelReadOnlyMetrics(t *testing.T) {
 		}
 		return string(b)
 	}
-	command("ip", "link", "add", "bbtest", "type", "dummy")
-	command("ip", "link", "set", "bbtest", "txqueuelen", "32", "up")
-	command("tc", "qdisc", "add", "dev", "bbtest", "root", "handle", "1:", kindHTB, "default", "1")
-	command("tc", "class", "add", "dev", "bbtest", "parent", "1:", "classid", "1:1", kindHTB,
+	command("ip", "link", "add", dummyInterface, "type", "dummy")
+	command("ip", "link", "set", dummyInterface, "txqueuelen", "32", "up")
+	command("tc", "qdisc", "add", "dev", dummyInterface, "root", "handle", "1:", kindHTB, "default", "1")
+	command("tc", "class", "add", "dev", dummyInterface, "parent", "1:", "classid", "1:1", kindHTB,
 		"rate", "10mbit", "ceil", "20mbit", "burst", "8000b", "cburst", "16000b")
-	command("tc", "class", "add", "dev", "bbtest", "parent", "1:", "classid", "1:2", kindHTB, "rate", "100mbit")
-	command("tc", "qdisc", "add", "dev", "bbtest", "parent", "1:1", "handle", "10:",
+	command("tc", "class", "add", "dev", dummyInterface, "parent", "1:", "classid", "1:2", kindHTB, "rate", "100mbit")
+	command("tc", "qdisc", "add", "dev", dummyInterface, "parent", "1:1", "handle", "10:",
 		"netem", "delay", "20ms", "5ms", "loss", "1%")
-	command("tc", "qdisc", "add", "dev", "bbtest", "parent", "1:2", "handle", "20:", kindPFIFO, "limit", "20")
-	command("tc", "filter", "add", "dev", "bbtest", "parent", "1:", "protocol", "ip", "prio", "1",
+	command("tc", "qdisc", "add", "dev", dummyInterface, "parent", "1:2", "handle", "20:", kindPFIFO, "limit", "20")
+	command("tc", "filter", "add", "dev", dummyInterface, "parent", "1:", "protocol", "ip", "prio", "1",
 		"u32", "match", "ip", "dst", "10.0.0.0/8", "flowid", "1:2")
 	path := "/proc/self/task/" + strconv.Itoa(unix.Gettid()) + "/ns/net"
-	before := command("tc", "-j", "qdisc", "show", "dev", "bbtest") + command("tc", "-j", "class", "show", "dev", "bbtest")
+	before := command("tc", "-j", "qdisc", "show", "dev", dummyInterface) + command("tc", "-j", "class", "show", "dev", dummyInterface)
 	reader, err := openKernel(path)
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestKernelReadOnlyMetrics(t *testing.T) {
 	s := &snapshot{infoDue: true}
 	nr := &namespaceReader{id: id, reader: reader, objects: map[string]kernelObject{}}
 	s.readers = append(s.readers, nr)
-	s.addObjects(nr, objects, names([]string{"bbtest"}), true, "")
+	s.addObjects(nr, objects, names([]string{dummyInterface}), true, "")
 	h := newHarness(t, s)
 	m := h.collect(t)
 	for name, want := range map[string]int64{
@@ -166,7 +166,7 @@ func TestKernelReadOnlyMetrics(t *testing.T) {
 		t.Fatalf("netem delay %+v", delay.DataPoints)
 	}
 	rules := 0
-	info, _ := m["brakebear.classifier.info"].Data.(metricdata.Gauge[int64])
+	info, _ := m[metricClassifierInfo].Data.(metricdata.Gauge[int64])
 	for _, p := range info.DataPoints {
 		cidr, _ := p.Attributes.Value("brakebear.rule.cidr")
 		target, _ := p.Attributes.Value("brakebear.rule.target")
@@ -180,65 +180,33 @@ func TestKernelReadOnlyMetrics(t *testing.T) {
 	if len(sumPoints(m["brakebear.qdisc.sent"])) < 3 || len(sumPoints(m["brakebear.link.io"])) != 2 {
 		t.Fatal("counters missing")
 	}
-	if after := command("tc", "-j", "qdisc", "show", "dev", "bbtest") + command("tc", "-j", "class", "show", "dev", "bbtest"); after != before {
+	after := command("tc", "-j", "qdisc", "show", "dev", dummyInterface) + command("tc", "-j", "class", "show", "dev", dummyInterface)
+	if after != before {
 		t.Fatalf("read-only observation altered shaping: %s %s", before, after)
 	}
-	command("tc", "class", "change", "dev", "bbtest", "parent", "1:", "classid", "1:1", kindHTB, "rate", "11mbit")
+	command("tc", "class", "change", "dev", dummyInterface, "parent", "1:", "classid", "1:1", kindHTB, "rate", "11mbit")
 	h.collect(t)
 	if !nr.invalid {
 		t.Fatal("configuration change not observed")
 	}
 }
 
-//nolint:gocyclo,cyclop // Fake Docker API for one shared-namespace topology.
 func TestDiscoverySharedNamespaceAndRuntimeImage(t *testing.T) {
 	if os.Getenv("BRAKEBEAR_LINUX_INTEGRATION") != "1" {
 		t.Skip("requires disposable namespace permissions")
 	}
-	imageID := "sha256:" + strings.Repeat("a", 64)
-	first, second := strings.Repeat("1", 64), strings.Repeat("2", 64)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		var value any
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/containers/json"):
-			value = []map[string]any{{"Id": first, "Names": []string{"/" + testContainer}}, {"Id": second, "Names": []string{"/execution"}}}
-		case strings.Contains(r.URL.Path, "/containers/"):
-			id, name := first, "/"+testContainer
-			if strings.Contains(r.URL.Path, second) {
-				id, name = second, "/execution"
-			}
-			value = map[string]any{
-				"Id":         id,
-				"Name":       name,
-				"Image":      imageID,
-				"State":      map[string]any{"Pid": os.Getpid(), "StartedAt": "2026-12-01T00:00:00Z"},
-				"Config":     map[string]any{"Image": "fixture:mutable", "Env": []string{"SECRET=do-not-export"}},
-				"HostConfig": map[string]any{"NetworkMode": scopeHost},
-			}
-		case strings.Contains(r.URL.Path, "/images/"):
-			value = map[string]any{
-				"Id":           imageID,
-				"Architecture": "arm64",
-				"RepoDigests":  []string{"fixture@sha256:" + strings.Repeat("b", 64)},
-				"Config": map[string]any{
-					"Labels": map[string]any{"org.opencontainers.image.revision": "immutable-fixture-revision", "secret": "do-not-export"},
-				},
-			}
-		default:
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		if err := json.NewEncoder(w).Encode(value); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer server.Close()
-	cli, err := client.NewClientWithOpts(client.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")), client.WithVersion("1.47"))
-	if err != nil {
-		t.Fatal(err)
+	image := map[string]any{
+		"Id":           fixtureImageID,
+		"Architecture": "arm64",
+		"RepoDigests":  []string{"fixture@sha256:" + strings.Repeat("b", 64)},
+		"Config": map[string]any{
+			"Labels": map[string]any{"org.opencontainers.image.revision": "immutable-fixture-revision", "secret": "do-not-export"},
+		},
 	}
-	defer func() { _ = cli.Close() }()
+	cli := fakeDocker(t,
+		fakeContainer{id: strings.Repeat("1", 64), name: testContainer, mode: scopeHost, pid: os.Getpid, image: image},
+		fakeContainer{id: strings.Repeat("2", 64), name: "execution", mode: scopeHost, pid: os.Getpid, image: image},
+	)
 	cfg := Config{
 		Enabled:        true,
 		CollectOnly:    true,
@@ -270,7 +238,7 @@ func TestDiscoverySharedNamespaceAndRuntimeImage(t *testing.T) {
 		resolution, _ := p.attrs.Value("brakebear.service.resolution")
 		image, _ := p.attrs.Value("container.image.id")
 		revision, _ := p.attrs.Value("brakebear.image.revision")
-		if attribution.AsString() != "shared_namespace" || resolution.AsString() != statusResolved || image.AsString() != imageID ||
+		if attribution.AsString() != attributionShared || resolution.AsString() != statusResolved || image.AsString() != fixtureImageID ||
 			revision.AsString() != "immutable-fixture-revision" {
 			t.Fatalf("service mapping lost: %s", p.attrs.Encoded(otelattr.DefaultEncoder()))
 		}
@@ -308,5 +276,133 @@ func BenchmarkKernelCollect(b *testing.B) {
 		if _, err := r.Produce(b.Context()); err != nil || nr.invalid {
 			b.Fatal("kernel collection lost continuity; benchmark invalid")
 		}
+	}
+}
+
+//nolint:gocognit,gocyclo,cyclop,funlen // One disposable namespace through discovery, topology changes and replacement.
+func TestServiceInterfacesAndTopologyChanges(t *testing.T) {
+	if os.Getenv("BRAKEBEAR_LINUX_INTEGRATION") != "1" {
+		t.Skip("requires disposable Linux container with NET_ADMIN,SYS_ADMIN, iproute2 and bash")
+	}
+	var tid atomic.Int64
+	cli := fakeDocker(t, fakeContainer{id: "abc", name: testContainer, mode: modeBridge, pid: func() int { return int(tid.Load()) }})
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	original, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = original.Close() }()
+	isolated, err := netns.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = isolated.Close() }()
+	defer func() {
+		if err := netns.Set(original); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	command := func(args ...string) {
+		t.Helper()
+		b, e := exec.CommandContext(t.Context(), args[0], args[1:]...).CombinedOutput() //nolint:gosec // Fixed test commands in an isolated namespace.
+		if e != nil {
+			t.Fatalf("%v: %v %s", args, e, b)
+		}
+	}
+	traffic := func() {
+		t.Helper()
+		command("bash", "-c", "for i in $(seq 200); do echo payload > /dev/udp/10.99.0.2/9; done")
+	}
+	command("ip", "link", "add", dummyInterface, "type", "dummy")
+	command("ip", "addr", "add", "10.99.0.1/24", "dev", dummyInterface)
+	command("ip", "link", "set", dummyInterface, "up")
+	command("tc", "qdisc", "add", "dev", dummyInterface, "root", "handle", "1:", kindHTB, "default", "1")
+	command("tc", "class", "add", "dev", dummyInterface, "parent", "1:", "classid", "1:1", kindHTB, "rate", "100mbit")
+	command("tc", "class", "add", "dev", dummyInterface, "parent", "1:", "classid", "1:2", kindHTB, "rate", "100mbit")
+	command("tc", "qdisc", "add", "dev", dummyInterface, "parent", "1:2", "handle", "20:", kindPFIFO, "limit", "20")
+	command("tc", "filter", "add", "dev", dummyInterface, "parent", "1:", "protocol", "ip", "prio", "1",
+		"u32", "match", "ip", "dst", "10.0.0.0/8", "flowid", "1:2")
+	tid.Store(int64(unix.Gettid()))
+	interfaces := func(s *snapshot) string {
+		for _, p := range s.info {
+			if v, ok := p.attrs.Value("brakebear.service.interfaces"); ok {
+				return v.AsString()
+			}
+		}
+		return ""
+	}
+	selection := ServiceConfig{ID: "bn", ContainerName: testContainer, Interfaces: []string{dummyInterface, "missing0"}}
+	missing, err := discover(t.Context(), Config{Services: []ServiceConfig{selection}}, cli, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interfaces(missing) != "incomplete" || !missing.partial() {
+		t.Fatal("a missing configured interface must make discovery incomplete")
+	}
+	missing.Close()
+	selection.Interfaces = []string{dummyInterface}
+	cfg := Config{Services: []ServiceConfig{selection}}
+	snap, err := discover(t.Context(), cfg, cli, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interfaces(snap) != statusComplete || snap.partial() {
+		t.Fatal("configured interfaces were all found")
+	}
+	h := newHarness(t, snap)
+	h.runner.generation = 1
+	h.runner.discoverSnapshot = func(c context.Context) (*snapshot, error) { return discover(c, cfg, cli, nil) }
+	defer func() { h.runner.current.Close() }()
+	classSent := func(handle string) (metricdata.DataPoint[int64], bool) {
+		for _, p := range sumPoints(h.collect(t)["brakebear.class.sent"]) {
+			if v, _ := p.Attributes.Value("brakebear.tc.handle"); v.AsString() == handle {
+				return p, true
+			}
+		}
+		return metricdata.DataPoint[int64]{}, false
+	}
+	traffic()
+	first, ok := classSent("1:2")
+	if !ok || first.Value == 0 {
+		t.Fatalf("no traffic counted in class 1:2: %+v", first)
+	}
+	command("tc", "filter", "add", "dev", dummyInterface, "parent", "1:", "protocol", "ip", "prio", "2",
+		"u32", "match", "ip", "dst", "192.168.0.0/16", "flowid", "1:1")
+	traffic()
+	afterFilter, ok := classSent("1:2")
+	if !ok || !afterFilter.StartTime.Equal(first.StartTime) || afterFilter.Value <= first.Value || !h.runner.unverified {
+		t.Fatalf("a filter change must keep sampling and mark the topology unverified: %+v", afterFilter)
+	}
+	if err := h.runner.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if h.runner.generation != 2 || h.runner.unverified {
+		t.Fatalf("a verified filter change must start a new generation: %d", h.runner.generation)
+	}
+	verified, ok := classSent("1:2")
+	if !ok || !verified.StartTime.Equal(first.StartTime) {
+		t.Fatal("reconciling a filter change restarted the class counters")
+	}
+	pfifo := func() metricdata.DataPoint[int64] {
+		t.Helper()
+		for _, p := range sumPoints(h.collect(t)["brakebear.qdisc.sent"]) {
+			if v, _ := p.Attributes.Value("brakebear.tc.handle"); v.AsString() == "20:" {
+				return p
+			}
+		}
+		t.Fatal("no pfifo point")
+		return metricdata.DataPoint[int64]{}
+	}
+	before := pfifo()
+	command("tc", "qdisc", "del", "dev", dummyInterface, "parent", "1:2", "handle", "20:")
+	command("tc", "qdisc", "add", "dev", dummyInterface, "parent", "1:2", "handle", "20:", kindPFIFO, "limit", "20")
+	command("bash", "-c", "for i in $(seq 5); do echo payload > /dev/udp/10.99.0.2/9; done")
+	replaced := pfifo()
+	if replaced.Value >= before.Value || !replaced.StartTime.After(before.StartTime) {
+		t.Fatalf("a same-handle replacement must restart its counters: before %+v after %+v", before, replaced)
+	}
+	if class, _ := classSent("1:2"); !class.StartTime.Equal(first.StartTime) {
+		t.Fatal("replacing a leaf qdisc restarted its parent class")
 	}
 }

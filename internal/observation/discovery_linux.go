@@ -51,6 +51,12 @@ const (
 	metricClassRate    = "brakebear.class.rate"
 	metricTxQueueLen   = "brakebear.link.tx_queue_len"
 
+	modeBridge           = "bridge"
+	modeSharedContainer  = "shared_container"
+	attributionDedicated = "dedicated_namespace"
+	attributionShared    = "shared_namespace"
+	metricClassifierInfo = "brakebear.classifier.info"
+
 	kindLink  = "link"
 	kindQdisc = "qdisc"
 	kindClass = "class"
@@ -80,6 +86,7 @@ const (
 
 type namespaceReader struct {
 	id           string
+	instance     string
 	invalid      bool
 	readFailures int
 	reader       kernelReading
@@ -92,7 +99,7 @@ type source struct {
 	kind      string
 	attrs     attribute.Set
 	rx, tx    attribute.Set
-	start     time.Time
+	starts    map[string]time.Time
 	configDue bool
 }
 
@@ -148,10 +155,10 @@ func networkMode(mode string) string {
 	switch {
 	case mode == scopeHost || mode == "none":
 		return mode
-	case mode == "bridge" || mode == "default":
-		return "bridge"
+	case mode == modeBridge || mode == "default":
+		return modeBridge
 	case strings.HasPrefix(mode, "container:"):
-		return "shared_container"
+		return modeSharedContainer
 	default:
 		return "other"
 	}
@@ -194,25 +201,114 @@ func usableInspect(info dockertypes.InspectResponse) bool {
 }
 
 type resolvedService struct {
-	attrs     []attribute.KeyValue
-	netns     string
-	container string
+	attrs      []attribute.KeyValue
+	netns      string
+	container  string
+	instance   string
+	shared     bool
+	interfaces []string
 }
 
-//nolint:gocognit,gocyclo,cyclop,funlen // Reconcile one bounded topology snapshot.
-func discover(ctx context.Context, cfg Config, cli *client.Client, observer []attribute.KeyValue) (*snapshot, error) {
-	s := &snapshot{infoDue: true}
-	success := false
-	defer func() {
-		if !success {
-			s.Close()
-		}
-	}()
-	namespaces, hostInterfaces, monitor := statusComplete, "not_configured", "available"
-	containers, err := cli.ContainerList(ctx, dockertypes.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("discover: %w", err)
+type discovery struct {
+	paths      map[string]string
+	selected   map[string]map[string]bool
+	owners     map[string][]string
+	hostID     string
+	namespaces string
+}
+
+func (d *discovery) resolve(ctx context.Context, cli *client.Client, containers []dockertypes.Summary, selection ServiceConfig) resolvedService {
+	kind, reference := "exact_name", selection.ContainerName
+	if selection.ContainerID != "" {
+		kind, reference = "container_id", selection.ContainerID
 	}
+	svc := resolvedService{interfaces: selection.Interfaces, attrs: []attribute.KeyValue{
+		attribute.String("brakebear.service.id", selection.ID),
+		attribute.String("brakebear.service.selector.kind", kind),
+		attribute.String("brakebear.service.selector", reference),
+	}}
+	resolution := "absent"
+	ids := exactCandidates(containers, selection.ContainerName, selection.ContainerID)
+	if len(ids) > 1 {
+		resolution = "ambiguous"
+	}
+	if len(ids) == 1 {
+		resolution = statusUnavailable
+		info, e := cli.ContainerInspect(ctx, ids[0])
+		if e == nil && usableInspect(info) {
+			path := fmt.Sprintf("/proc/%d/ns/net", info.State.Pid)
+			if id, e := namespaceID(path); e == nil {
+				resolution = statusResolved
+				svc.netns = id
+				svc.container = strings.TrimPrefix(info.Name, "/")
+				svc.instance = info.ID + "@" + info.State.StartedAt
+				mode := networkMode(string(info.HostConfig.NetworkMode))
+				svc.shared = mode == scopeHost || mode == modeSharedContainer
+				svc.attrs = append(svc.attrs, keyNetns.String(id))
+				svc.attrs = append(svc.attrs, containerAttributes(ctx, cli, info)...)
+				d.owners[id] = append(d.owners[id], svc.container)
+				if _, exists := d.paths[id]; !exists {
+					d.paths[id] = path
+					d.selected[id] = names(selection.Interfaces)
+				} else {
+					for name := range names(selection.Interfaces) {
+						d.selected[id][name] = true
+					}
+				}
+			}
+		}
+	}
+	if resolution != statusResolved {
+		d.namespaces = statusPartial
+	}
+	svc.attrs = append(svc.attrs, attribute.String("brakebear.service.resolution", resolution))
+	return svc
+}
+
+func (d *discovery) attribute(services []resolvedService) (map[string]bool, map[string]string) {
+	dedicated := map[string]bool{}
+	instances := map[string][]string{}
+	for i, svc := range services {
+		attribution := "unknown"
+		if svc.netns != "" {
+			attribution = attributionDedicated
+			if svc.shared || len(d.owners[svc.netns]) > 1 || svc.netns == d.hostID {
+				attribution = attributionShared
+			}
+			dedicated[svc.netns] = attribution == attributionDedicated
+			instances[svc.netns] = append(instances[svc.netns], svc.instance)
+		}
+		services[i].attrs = append(services[i].attrs, attribute.String("brakebear.service.attribution", attribution))
+	}
+	joined := map[string]string{}
+	for id, list := range instances {
+		sort.Strings(list)
+		joined[id] = strings.Join(list, ",")
+	}
+	return dedicated, joined
+}
+
+func (d *discovery) serviceInfo(s *snapshot, services []resolvedService, found map[string]map[string]bool) {
+	for _, svc := range services {
+		attrs := svc.attrs
+		if svc.netns != "" {
+			complete := len(found[svc.netns]) > 0
+			for _, name := range svc.interfaces {
+				complete = complete && found[svc.netns][name]
+			}
+			state := statusComplete
+			if !complete {
+				state, d.namespaces = "incomplete", statusPartial
+			}
+			attrs = append(slices.Clone(attrs), attribute.String("brakebear.service.interfaces", state))
+		}
+		s.info = append(s.info, infoPoint{"brakebear.service.info", attribute.NewSet(attrs...)})
+	}
+}
+
+func observerIdentity(
+	ctx context.Context, cfg Config, cli *client.Client, containers []dockertypes.Summary, observer []attribute.KeyValue,
+) []attribute.KeyValue {
 	mode := "shape_and_collect"
 	if cfg.CollectOnly {
 		mode = "collect_only"
@@ -225,124 +321,85 @@ func discover(ctx context.Context, cfg Config, cli *client.Client, observer []at
 			}
 		}
 	}
-	paths := map[string]string{}
-	selected := map[string]map[string]bool{}
-	hostID := ""
+	return observer
+}
+
+//nolint:gocyclo,cyclop,funlen // Reconcile one bounded topology snapshot.
+func discover(ctx context.Context, cfg Config, cli *client.Client, observer []attribute.KeyValue) (*snapshot, error) {
+	s := &snapshot{infoDue: true}
+	success := false
+	defer func() {
+		if !success {
+			s.Close()
+		}
+	}()
+	containers, err := cli.ContainerList(ctx, dockertypes.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("discover: %w", err)
+	}
+	observer = observerIdentity(ctx, cfg, cli, containers, observer)
+	d := &discovery{paths: map[string]string{}, selected: map[string]map[string]bool{}, owners: map[string][]string{}, namespaces: statusComplete}
+	hostInterfaces, monitor := "not_configured", "available"
 	if cfg.HostNamespace != "" {
 		id, e := namespaceID(cfg.HostNamespace)
 		if e != nil {
 			return nil, fmt.Errorf("host namespace: %w", e)
 		}
-		hostID = id
-		paths[id] = cfg.HostNamespace
-		selected[id] = names(cfg.HostInterfaces)
+		d.hostID = id
+		d.paths[id] = cfg.HostNamespace
+		d.selected[id] = names(cfg.HostInterfaces)
 		observer = append(observer, attribute.String("brakebear.host.netns.id", id))
 	}
-	owners := map[string][]string{}
 	services := make([]resolvedService, 0, len(cfg.Services))
 	for _, selection := range cfg.Services {
-		kind, reference := "exact_name", selection.ContainerName
-		if selection.ContainerID != "" {
-			kind, reference = "container_id", selection.ContainerID
-		}
-		svc := resolvedService{attrs: []attribute.KeyValue{
-			attribute.String("brakebear.service.id", selection.ID),
-			attribute.String("brakebear.service.selector.kind", kind),
-			attribute.String("brakebear.service.selector", reference),
-		}}
-		resolution := "absent"
-		ids := exactCandidates(containers, selection.ContainerName, selection.ContainerID)
-		if len(ids) > 1 {
-			resolution = "ambiguous"
-		}
-		if len(ids) == 1 {
-			resolution = statusUnavailable
-			info, e := cli.ContainerInspect(ctx, ids[0])
-			if e == nil && usableInspect(info) {
-				path := fmt.Sprintf("/proc/%d/ns/net", info.State.Pid)
-				if id, e := namespaceID(path); e == nil {
-					resolution = statusResolved
-					svc.netns = id
-					svc.container = strings.TrimPrefix(info.Name, "/")
-					svc.attrs = append(svc.attrs, keyNetns.String(id))
-					svc.attrs = append(svc.attrs, containerAttributes(ctx, cli, info)...)
-					owners[id] = append(owners[id], svc.container)
-					if _, exists := paths[id]; !exists {
-						paths[id] = path
-						selected[id] = names(selection.Interfaces)
-					} else {
-						for name := range names(selection.Interfaces) {
-							selected[id][name] = true
-						}
-					}
-				}
-			}
-		}
-		if resolution != statusResolved {
-			namespaces = statusPartial
-		}
-		svc.attrs = append(svc.attrs, attribute.String("brakebear.service.resolution", resolution))
-		services = append(services, svc)
+		services = append(services, d.resolve(ctx, cli, containers, selection))
 	}
-	if len(paths) > 16 {
+	if len(d.paths) > 16 {
 		return nil, errors.New("namespace bound exceeded")
 	}
-	for _, svc := range services {
-		attribution := "unknown"
-		if svc.netns != "" {
-			attribution = "dedicated_namespace"
-			if len(owners[svc.netns]) > 1 || svc.netns == hostID {
-				attribution = "shared_namespace"
-			}
-		}
-		attrs := append(slices.Clone(svc.attrs), attribute.String("brakebear.service.attribution", attribution))
-		s.info = append(s.info, infoPoint{"brakebear.service.info", attribute.NewSet(attrs...)})
-	}
-	ids := make([]string, 0, len(paths))
-	for id := range paths {
+	dedicated, instances := d.attribute(services)
+	ids := make([]string, 0, len(d.paths))
+	for id := range d.paths {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	found := map[string]bool{}
+	found := map[string]map[string]bool{}
 	for _, id := range ids {
-		if id == hostID && len(selected[id]) == 0 {
+		if id == d.hostID && len(d.selected[id]) == 0 {
 			continue
 		}
-		reader, e := openKernel(paths[id])
+		reader, e := openKernel(d.paths[id])
 		if e != nil {
-			namespaces, monitor = statusPartial, statusUnavailable
+			d.namespaces, monitor = statusPartial, statusUnavailable
 			continue
 		}
-		nr := &namespaceReader{id: id, reader: reader, objects: map[string]kernelObject{}}
+		nr := &namespaceReader{id: id, instance: instances[id], reader: reader, objects: map[string]kernelObject{}}
 		s.readers = append(s.readers, nr)
 		objects, e := reader.Read(time.Now().Add(100 * time.Millisecond))
 		if e != nil {
-			namespaces = statusPartial
+			d.namespaces = statusPartial
 			continue
 		}
 		owner := ""
-		if id != hostID && len(owners[id]) == 1 {
-			owner = owners[id][0]
+		if dedicated[id] {
+			owner = d.owners[id][0]
 		}
-		for _, name := range s.addObjects(nr, objects, selected[id], id == hostID, owner) {
-			if id == hostID {
-				found[name] = true
-			}
-		}
+		found[id] = names(s.addObjects(nr, objects, d.selected[id], id == d.hostID, owner))
 	}
+	d.serviceInfo(s, services, found)
 	if len(cfg.HostInterfaces) > 0 {
 		hostInterfaces = statusComplete
 		for _, name := range cfg.HostInterfaces {
-			if !found[name] {
+			if !found[d.hostID][name] {
 				hostInterfaces = statusPartial
 			}
 		}
 	}
 	if s.excluded > 0 {
-		namespaces = statusPartial
+		d.namespaces = statusPartial
 	}
 	observer = append(observer,
-		attribute.String("brakebear.discovery.namespaces", namespaces),
+		attribute.String("brakebear.discovery.namespaces", d.namespaces),
 		attribute.String("brakebear.discovery.host_interfaces", hostInterfaces),
 		attribute.String("brakebear.discovery.change_monitor", monitor),
 	)

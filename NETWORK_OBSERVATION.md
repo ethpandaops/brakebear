@@ -16,6 +16,7 @@ log_level: info
 observation:
   enabled: true
   collect_only: true
+  sample_interval: 100ms # Kernel read cadence (10ms to 1m), independent of export.
   self_container: brakebear
   # Requires host PID namespace, or change this to a host-proc bind mount.
   host_namespace: /proc/1/ns/net
@@ -42,7 +43,7 @@ Export is configured with the standard OpenTelemetry environment variables:
 | --- | --- |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) | Receiver, for example `http://127.0.0.1:4318/v1/metrics` or `http://127.0.0.1:4317` for gRPC |
 | `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `http/protobuf` (default) or `grpc` |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Collection and export interval in milliseconds (default 60000; 100 for queue sampling) |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Export interval in milliseconds (default 1000 here); every export carries the samples taken since the previous one |
 | `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `_TIMEOUT`, `_COMPRESSION`, `_CERTIFICATE`, ... | As defined by the OTLP exporter specification |
 | `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` | Deployment identity, for example `host.id=...,cloud.provider=digitalocean,cloud.region=tor1,host.type=s-8vcpu-16gb` |
 
@@ -66,29 +67,66 @@ empty shaping rates for collect-only mode.
 
 ## Collection
 
-Every collection (each `OTEL_METRIC_EXPORT_INTERVAL`) reads every selected
-namespace once over persistent namespace-bound netlink sockets, at most four
-namespaces concurrently with a 100 ms deadline each. All points of a collection
-share one timestamp. A namespace whose read fails, times out or is invalidated
-emits no points for that collection; absence means "not observed", never zero.
-Kernel statistics that an object does not expose are absent, not zero.
+A sampler reads every selected namespace once per `sample_interval` over
+persistent namespace-bound netlink sockets, at most four namespaces concurrently
+with a 100 ms deadline each. All points of one collection share its timestamp,
+taken before the reads; `brakebear.observer.collection.read_span` is the time
+from that timestamp to the end of the last read. Export runs separately: samples
+wait in a bounded buffer (100,000 points, oldest dropped first and counted in
+`brakebear.observer.collections.dropped`), each export takes at most 10,000
+points, and OTLP retries back off from 250 ms to 2 s for at most 20 s. A slow or
+unavailable receiver therefore delays delivery, never sampling. A sample that is
+late because the previous one took longer than the interval is counted in
+`brakebear.observer.collections.skipped`.
 
-Every read compares each source with the previous read. A missing object, a
-changed qdisc/class identity or options, a counter decrease, three consecutive
-read failures or a failed Docker inventory invalidate that namespace until it is
-reconciled. Netlink change notifications, including lost ones, only request a
-reconciliation; sampling continues while the per-read checks pass. Docker and
-kernel state are reconciled every 30 s and after invalidations or notifications,
-with a 1–30 s backoff so churn cannot cause a rediscovery loop. Series whose namespace
-stayed continuous keep their start time; every other series gets a new start
-time at its first point after reconciliation. Container recreation creates a new
-namespace ID and therefore new series.
+A namespace whose read fails, times out or is invalidated emits no points for that
+collection; absence means "not observed", never zero. Kernel statistics that an
+object does not expose are absent, not zero.
 
-Analysis: a cumulative series is identified by its attributes **and** its start
-time. Compute per-interval deltas only between consecutive points with the same
-start time. The first point of a start time is a baseline (start time equals its
-timestamp), not an increment. Sampled backlog is a lower bound on peaks between
-collections.
+Every read compares each source with the previous read. A missing object, changed
+qdisc/class identity or options (HTB's changing direct packet count excluded),
+three consecutive read failures or a failed Docker inventory invalidate that
+namespace until it is reconciled. A decrease of one counter, such as a 32-bit
+queue statistic wrapping or a qdisc replaced under the same handle, restarts only
+that counter's series and is counted in `brakebear.observer.counter_resets`.
+Docker and kernel state are reconciled every 30 s and after notifications, resets
+or invalidations, with a 1–30 s backoff so churn cannot cause a rediscovery loop.
+Reconciliation never reads the kernel while holding the sampling lock.
+
+`brakebear.observer.topology.generation` increases whenever reconciliation
+verifies a change: a new or changed object, filter, interface, container or
+service mapping, or any netlink change notification, counter reset or
+invalidation since the previous generation. `brakebear.observer.topology.unverified`
+is 1 from such an event until reconciliation finishes. Info and configuration
+gauges carry `brakebear.topology.generation`; join metadata to samples of the
+same generation. Counters that stay continuous keep their start time across
+generations; a rescheduled container (new container ID or start time) restarts
+its namespace's series even when the kernel reuses the namespace inode.
+
+The wall clock and the monotonic clock are compared at every collection. A step
+of more than 1 ms in either direction, or a wall clock that does not advance,
+counts in `brakebear.observer.clock_steps` and ends the rate epoch: every series
+restarts, and the new start time is the step's timestamp minus the number of
+steps so far in nanoseconds, so it never follows its points and never repeats an
+earlier storage key. Gauges carry the epoch start as their start time.
+`brakebear.observer.monotonic_time` gives elapsed seconds since the observer
+started for every collection.
+
+## Query semantics
+
+- A cumulative series is identified by its attributes **and** its start time.
+  Deduplicate points by that identity plus timestamp.
+- Take deltas only between consecutive points of the same series. The first point
+  of a start time is a baseline (its start is its timestamp or just before), not
+  an increment.
+- Divide a delta by the time between its two points. Where spacing exceeds about
+  1.5 sample intervals, or `skipped`/`dropped` increased, the delta still holds
+  the total for the longer span but no rate, peak or backlog claim holds inside
+  it.
+- `network.io.direction` is logical, relative to the observed namespace: an IFB
+  device, its classes and its classifiers carry `receive`, even though the IFB
+  itself transmits that traffic.
+- Sampled backlog bounds peaks between collections from below.
 
 Docker list/inspect/image APIs supply selected identities. Inspect the **running
 container's image**, not the current registry tag. No Docker env, command,
@@ -108,14 +146,14 @@ Host/provider hidden queues and capacity are not observable.
 ## Metrics
 
 Kernel series carry `brakebear.netns.id`, `network.interface.name`,
-`brakebear.interface.scope` (`host`, `container`, `ifb`) and, when exactly one
-selected container owns the namespace, `container.name`. Link counters add
+`brakebear.interface.scope` (`host`, `container`, `ifb`) and, when one selected
+container owns the namespace exclusively, `container.name`. Link counters add
 `network.io.direction` (`receive`, `transmit`). Qdisc and class series add
 `brakebear.tc.kind`, `brakebear.tc.handle`, `brakebear.tc.parent` and
 `network.io.direction` (`receive` for IFB, ingress and clsact, otherwise
 `transmit`).
 
-Collected every interval:
+Collected every sample:
 
 | Metric | Type | Unit |
 | --- | --- | --- |
@@ -126,6 +164,8 @@ Collected every interval:
 | `brakebear.{qdisc,class}.backlog` | gauge | By |
 | `brakebear.{qdisc,class}.qlen` | gauge | {packet} |
 | `brakebear.observer.sources`, `.excluded_sources` | gauge | {source} |
+| `brakebear.observer.topology.generation`, `.topology.unverified` | gauge | 1 |
+| `brakebear.observer.monotonic_time`, `.collection.read_span` | gauge | s |
 
 Configuration and identity, sent on a series' first collection and again after
 every 30 s reconciliation:
@@ -139,7 +179,7 @@ every 30 s reconciliation:
 | `brakebear.netem.loss` | gauge | 1 (probability) |
 | `brakebear.link.tx_queue_len` | gauge | {packet} |
 | `brakebear.provider.cap` | gauge | bit/s |
-| `brakebear.service.info` | gauge, value 1 | service selection and resolution, `container.id`, `container.name`, `container.image.id`, `container.image.name`, image architecture/revision/repo digests, network mode, start time, namespace and attribution |
+| `brakebear.service.info` | gauge, value 1 | service selection, resolution and attribution (`shared_namespace` for host and `container:` network modes or several selected services), `brakebear.service.interfaces` (`incomplete` when a configured interface is missing), `container.id`, `container.name`, `container.image.id`, `container.image.name`, image architecture/revision/repo digests, network mode, start time, namespace and attribution |
 | `brakebear.interface.info` | gauge, value 1 | interface index, kind, scope and IFB `redirect_from` |
 | `brakebear.classifier.info` | gauge, value 1 | one point per filter rule (index, priority, protocol, selector, CIDR, action, target) with the attach point, default class and readback status |
 | `brakebear.observer.info` | gauge, value 1 | resource attributes, collection mode, the observer's own container and image, and discovery coverage |
@@ -148,6 +188,8 @@ every 30 s reconciliation:
 only a few resource attributes still store host and provider facts.
 
 Observer health, cumulative from process start:
+`brakebear.observer.counter_resets` (`brakebear.counter`),
+`brakebear.observer.collections.dropped`,
 `brakebear.observer.read.failures` (`error.type`: `timeout`, `partial_dump`,
 `read_error`), `brakebear.observer.invalidations`
 (`brakebear.invalidation.reason`), `brakebear.observer.change_notifications`
@@ -156,8 +198,7 @@ Observer health, cumulative from process start:
 (collections later than one interval), `brakebear.observer.reconciliations`
 (`brakebear.reconciliation.result`), `brakebear.observer.clock_steps`,
 `brakebear.observer.export.failures`, `brakebear.observer.failures` and the
-`brakebear.observer.read.duration` histogram. Health counters recorded during a
-collection appear in the next export.
+`brakebear.observer.read.duration` histogram.
 
 Cardinality is bounded by at most 16 namespaces, 32 interfaces, 64 kernel
 sources, 32 classifiers and 128 rules per classifier; excluded sources are

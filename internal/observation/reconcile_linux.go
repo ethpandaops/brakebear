@@ -15,33 +15,22 @@ type kernelReading interface {
 	Close()
 }
 
-func continuousReaders(old, fresh *snapshot) map[string]bool {
+func continuousReaders(old, fresh *snapshot) (map[string]bool, bool) {
 	result := map[string]bool{}
+	notified := false
 	for _, nr := range old.readers {
-		_, _ = nr.reader.Changed()
+		changed, err := nr.reader.Changed()
+		notified = notified || changed || err != nil
 		if nr.invalid {
 			continue
 		}
 		for _, next := range fresh.readers {
-			if next.id == nr.id && next.rereadCounters() && objectsContinuous(nr.objects, next.objects) {
+			if next.id == nr.id && next.instance == nr.instance && sameObjects(nr.objects, next.objects) {
 				result[nr.id] = true
 			}
 		}
 	}
-	return result
-}
-
-func (nr *namespaceReader) rereadCounters() bool {
-	objects, err := nr.reader.Read(time.Now().Add(readTimeout))
-	if err != nil {
-		return false
-	}
-	for _, o := range objects {
-		if _, ok := nr.objects[o.key]; ok {
-			nr.objects[o.key] = o
-		}
-	}
-	return true
+	return result, notified
 }
 
 func unchanged(old, fresh *snapshot, continuous map[string]bool) bool {
@@ -57,10 +46,11 @@ func inheritStartTimes(old, fresh *snapshot, continuous map[string]bool) {
 			if next.id != nr.id {
 				continue
 			}
+			maps.Copy(next.objects, nr.objects)
 			for _, src := range next.sources {
 				for _, before := range nr.sources {
 					if before.key == src.key && before.attrs.Equals(&src.attrs) {
-						src.start = before.start
+						src.starts = before.starts
 					}
 				}
 			}
@@ -68,10 +58,9 @@ func inheritStartTimes(old, fresh *snapshot, continuous map[string]bool) {
 	}
 }
 
-func objectsContinuous(old, fresh map[string]kernelObject) bool {
+func sameObjects(old, fresh map[string]kernelObject) bool {
 	for key, before := range old {
-		after, ok := fresh[key]
-		if !ok || !sameObject(before, after) || decreased(before, after) {
+		if after, ok := fresh[key]; !ok || !sameObject(before, after) {
 			return false
 		}
 	}
@@ -90,13 +79,14 @@ func sameObject(a, b kernelObject) bool {
 	return true
 }
 
-func decreased(before, after kernelObject) bool {
+func decreased(before, after kernelObject) []string {
+	var names []string
 	for name, value := range before.values {
 		if counterValue[name] && after.values[name] < value {
-			return true
+			names = append(names, name)
 		}
 	}
-	return false
+	return names
 }
 
 func (r *Runner) fail(ctx context.Context, component string) {

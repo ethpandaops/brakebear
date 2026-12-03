@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -312,7 +313,7 @@ func parseTC(b []byte, class bool) (kernelObject, error) {
 		return o, fmt.Errorf("parseTC: %w", err)
 	}
 	o.tcKind = cstring(attrs[nl.TCA_KIND])
-	o.options = string(attrs[nl.TCA_OPTIONS])
+	o.options = stableOptions(o.tcKind, class, attrs[nl.TCA_OPTIONS])
 	if v := attrs[nl.TCA_STATS]; len(v) >= 32 {
 		o.values[valueBytes] = binary.NativeEndian.Uint64(v)
 		for i, name := range []string{valuePackets, valueDrops, valueOverlimits} {
@@ -396,6 +397,24 @@ func parseParameters(kind string, options []byte, class bool) map[string]uint64 
 		result[name] = uint64(binary.NativeEndian.Uint32(options))
 	}
 	return result
+}
+
+func stableOptions(kind string, class bool, options []byte) string {
+	if kind != kindHTB || class {
+		return string(options)
+	}
+	stable := slices.Clone(options)
+	attrs, err := nl.ParseRouteAttr(stable)
+	if err != nil {
+		return string(stable)
+	}
+	for _, a := range attrs {
+		// tc_htb_glob: version, rate2quantum, defcls, debug, direct_pkts (u32 each); direct_pkts counts traffic.
+		if a.Attr.Type&0x3fff == nl.TCA_HTB_INIT && len(a.Value) >= 20 {
+			clear(a.Value[16:20])
+		}
+	}
+	return string(stable)
 }
 
 func burstBytes(rate uint64, ticks uint32, ticksPerUsec float64) (uint64, bool) {
