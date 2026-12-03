@@ -12,17 +12,13 @@ log_level: info
 observation:
   enabled: true
   collect_only: true
-  host_id: lifecycle-fixture
-  network: fixture
-  instrumentation_revision: fixture
   host_namespace: /proc/1/ns/net
   host_interfaces: [bbreadonly]
-  metrics_address: 127.0.0.1:9106
 YAML
 # No Docker daemon: observation discovery must fail without triggering shaping
 # initialization, recovery or shutdown cleanup.
 export DOCKER_HOST=unix:///tmp/absent-docker.sock
-export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:4318/v1/logs
+export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:4318/v1/metrics OTEL_METRIC_EXPORT_INTERVAL=100
 /brakebear --config /tmp/observe.yaml run >/tmp/observe.log 2>&1 &
 pid=$!
 sleep 1

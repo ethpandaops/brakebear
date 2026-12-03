@@ -7,16 +7,75 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	dockertypes "github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
+	"go.opentelemetry.io/otel/attribute"
+)
+
+const (
+	statusUnavailable  = "unavailable"
+	statusPartial      = "partial"
+	statusComplete     = "complete"
+	statusResolved     = "resolved"
+	directionReceive   = "receive"
+	directionTransmit  = "transmit"
+	kindHTB            = "htb"
+	kindIngress        = "ingress"
+	kindPFIFO          = "pfifo"
+	kindBFIFO          = "bfifo"
+	scopeIFB           = "ifb"
+	scopeHost          = "host"
+	selectorAll        = "all"
+	valueRxBytes       = "rx_bytes"
+	valueRxPackets     = "rx_packets"
+	valueRxErrors      = "rx_errors"
+	valueRxDropped     = "rx_dropped"
+	valueTxBytes       = "tx_bytes"
+	valueTxPackets     = "tx_packets"
+	valueTxErrors      = "tx_errors"
+	valueTxDropped     = "tx_dropped"
+	valueBytes         = "bytes"
+	valuePackets       = "packets"
+	valueDrops         = "drops"
+	valueOverlimits    = "overlimits"
+	valueRequeues      = "requeues"
+	valueBacklog       = "backlog"
+	valueQlen          = "qlen"
+	metricObserverInfo = "brakebear.observer.info"
+	metricClassRate    = "brakebear.class.rate"
+	metricTxQueueLen   = "brakebear.link.tx_queue_len"
+
+	kindLink  = "link"
+	kindQdisc = "qdisc"
+	kindClass = "class"
+
+	paramTxQueueLen   = "tx_queue_len"
+	paramRate         = "rate"
+	paramCeil         = "ceil"
+	paramQuantum      = "quantum"
+	paramBurst        = "burst"
+	paramCburst       = "cburst"
+	paramLimitPackets = "limit_packets"
+	paramLimitBytes   = "limit_bytes"
+	paramLoss         = "loss"
+	paramDelay        = "delay"
+	paramJitter       = "jitter"
+
+	netemLatency64 = 10
+	netemJitter64  = 11
+
+	MaxSources    = 64
+	maxInterfaces = 32
+
+	keyNetns     = attribute.Key("brakebear.netns.id")
+	keyInterface = attribute.Key("network.interface.name")
+	keyDirection = attribute.Key("network.io.direction")
 )
 
 type namespaceReader struct {
@@ -25,53 +84,45 @@ type namespaceReader struct {
 	readFailures int
 	reader       kernelReading
 	objects      map[string]kernelObject
-	sourceKeys   map[string]string
+	sources      []*source
 }
+
+type source struct {
+	key       string
+	kind      string
+	attrs     attribute.Set
+	rx, tx    attribute.Set
+	start     time.Time
+	configDue bool
+}
+
+type infoPoint struct {
+	name  string
+	attrs attribute.Set
+}
+
 type snapshot struct {
-	data       ContextData
-	readers    []*namespaceReader
-	activeFrom int64
+	readers     []*namespaceReader
+	info        []infoPoint
+	fingerprint string
+	interfaces  int
+	sources     int
+	excluded    int
+	infoDue     bool
+}
+
+type iface struct {
+	index        int
+	name         string
+	attrs        []attribute.KeyValue
+	kind, scope  string
+	redirectFrom string
 }
 
 func (s *snapshot) Close() {
 	for _, r := range s.readers {
 		r.reader.Close()
 	}
-}
-
-func emptyImage() Image {
-	i := Image{
-		RequestedRef:      missing(wireUnknown),
-		ImageConfigDigest: missing(wireUnknown),
-		RepoDigestsStatus: wireUnavailable,
-		Architecture:      missing(wireUnknown),
-		SourceRevision:    missing(wireUnknown),
-	}
-	i.RepoDigests = make([]ImageRepoDigestsItem, 0)
-	return i
-}
-
-func inspectImage(ctx context.Context, cli *client.Client, imageID, requested string) Image {
-	result := emptyImage()
-	result.RequestedRef = unknown(requested)
-	result.ImageConfigDigest = unknown(imageID)
-	info, err := cli.ImageInspect(ctx, imageID)
-	if err != nil {
-		return result
-	}
-	result.Architecture = unknown(info.Architecture)
-	result.RepoDigestsStatus = wireObserved
-	if info.Config != nil {
-		result.SourceRevision = unknown(info.Config.Labels["org.opencontainers.image.revision"])
-	}
-	for _, ref := range info.RepoDigests {
-		parts := strings.SplitN(ref, "@", 2)
-		if len(parts) != 2 || len(result.RepoDigests) >= 8 {
-			continue
-		}
-		result.RepoDigests = append(result.RepoDigests, ImageRepoDigestsItem{Reference: ref, Digest: parts[1], Kind: wireUnknown})
-	}
-	return result
 }
 
 func exactCandidates(containers []dockertypes.Summary, name, id string) []string {
@@ -93,93 +144,84 @@ func exactCandidates(containers []dockertypes.Summary, name, id string) []string
 	return result
 }
 
-func contextBase(cfg Config, clock *Clock, process string) (ContextData, error) {
-	d := ContextData{
-		ContractVersion:         ContractVersion,
-		DeploymentRef:           unknown(cfg.DeploymentRef),
-		InstrumentationRevision: cfg.Revision,
-		Mode:                    "shape_and_collect",
-		CollectorContainerID:    missing(wireUnknown),
-		CollectorImage:          emptyImage(),
-		PreviousContextID:       missing(wireNotApplicable),
-		Containers:              []Container{},
-		Services:                []Service{},
-		Namespaces:              []Namespace{},
-		Interfaces:              []Interface{},
-		Sources:                 []Source{},
-		Classifiers:             []Classifier{},
+func networkMode(mode string) string {
+	switch {
+	case mode == scopeHost || mode == "none":
+		return mode
+	case mode == "bridge" || mode == "default":
+		return "bridge"
+	case strings.HasPrefix(mode, "container:"):
+		return "shared_container"
+	default:
+		return "other"
 	}
-	if cfg.CollectOnly {
-		d.Mode = "collect_only"
-	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return d, fmt.Errorf("contextBase: %w", err)
-	}
-	d.Network.Name = cfg.Network
-	d.Network.GenesisValidatorsRoot = unknown(cfg.GenesisRoot)
-	d.Host.ID = cfg.HostID
-	d.Host.BootID = strings.TrimSpace(string(boot))
-	d.Host.Provider = unknown(cfg.Provider)
-	d.Host.Region = unknown(cfg.Region)
-	d.Host.InstanceID = unknown(cfg.InstanceID)
-	d.Host.InstanceType = unknown(cfg.InstanceType)
-	d.Host.CapStatus = wireUnknown
-	d.Host.ProviderCaps = cfg.ProviderCaps
-	if d.Host.ProviderCaps == nil {
-		d.Host.ProviderCaps = []ProviderCap{}
-	}
-	if len(d.Host.ProviderCaps) > 0 {
-		d.Host.CapStatus = "declared"
-	}
-	d.Clock.SourceProcessID = process
-	d.Clock.MonotonicOrigin = "process-start"
-	var monoRes, wallRes unix.Timespec
-	if err := unix.ClockGetres(unix.CLOCK_MONOTONIC, &monoRes); err != nil {
-		return d, fmt.Errorf("contextBase: %w", err)
-	}
-	if err := unix.ClockGetres(unix.CLOCK_REALTIME, &wallRes); err != nil {
-		return d, fmt.Errorf("contextBase: %w", err)
-	}
-	d.Clock.MonotonicResolutionNS = ns(monoRes.Nano())
-	d.Clock.WallResolutionNS = ns(wallRes.Nano())
-	d.Clock.StepToleranceNS = "1000000"
-	d.Schedule.IntervalNS = ns(TickNS)
-	d.Schedule.BatchIntervalNS = ns(WindowNS)
-	d.Schedule.ReconcileIntervalNS = ns(30 * WindowNS)
-	d.Coverage.NamespaceDiscovery = wireComplete
-	d.Coverage.HostUplinkDiscovery = wireUnavailable
-	d.Coverage.TCConfiguration = wirePartial
-	d.Coverage.ChangeMonitor = wireAvailable
-	d.Coverage.ExclusionReason = wireNone
-	d.ObservedAt = clock.Point()
-	return d, nil
 }
 
-//nolint:gocognit,gocyclo,cyclop,funlen,maintidx // Reconcile one bounded immutable topology snapshot.
-func discover(ctx context.Context, cfg Config, clock *Clock, process string, cli *client.Client) (*snapshot, error) {
-	data, err := contextBase(cfg, clock, process)
-	if err != nil {
-		return nil, fmt.Errorf("discover: %w", err)
+func containerAttributes(ctx context.Context, cli *client.Client, info dockertypes.InspectResponse) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("container.id", info.ID),
+		attribute.String("container.name", strings.TrimPrefix(info.Name, "/")),
+		attribute.String("brakebear.container.network_mode", networkMode(string(info.HostConfig.NetworkMode))),
 	}
-	s := &snapshot{data: data}
+	if started, err := time.Parse(time.RFC3339Nano, info.State.StartedAt); err == nil {
+		attrs = append(attrs, attribute.Int64("brakebear.container.started_unix_ns", started.UnixNano()))
+	}
+	optional := func(key, value string) {
+		if value != "" {
+			attrs = append(attrs, attribute.String(key, value))
+		}
+	}
+	optional("container.image.id", info.Image)
+	optional("container.image.name", info.Config.Image)
+	image, err := cli.ImageInspect(ctx, info.Image)
+	if err != nil {
+		return attrs
+	}
+	optional("brakebear.image.architecture", image.Architecture)
+	if image.Config != nil {
+		optional("brakebear.image.revision", image.Config.Labels["org.opencontainers.image.revision"])
+	}
+	digests := image.RepoDigests
+	if len(digests) > 8 {
+		digests = digests[:8]
+	}
+	optional("brakebear.image.repo_digests", strings.Join(digests, ","))
+	return attrs
+}
+
+func usableInspect(info dockertypes.InspectResponse) bool {
+	return info.ContainerJSONBase != nil && info.State != nil && info.State.Pid > 0 && info.Config != nil && info.HostConfig != nil
+}
+
+type resolvedService struct {
+	attrs     []attribute.KeyValue
+	netns     string
+	container string
+}
+
+//nolint:gocognit,gocyclo,cyclop,funlen // Reconcile one bounded topology snapshot.
+func discover(ctx context.Context, cfg Config, cli *client.Client, observer []attribute.KeyValue) (*snapshot, error) {
+	s := &snapshot{infoDue: true}
 	success := false
 	defer func() {
 		if !success {
 			s.Close()
 		}
 	}()
+	namespaces, hostInterfaces, monitor := statusComplete, "not_configured", "available"
 	containers, err := cli.ContainerList(ctx, dockertypes.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("discover: %w", err)
 	}
+	mode := "shape_and_collect"
+	if cfg.CollectOnly {
+		mode = "collect_only"
+	}
+	observer = append(slices.Clone(observer), attribute.String("brakebear.observer.mode", mode))
 	if cfg.SelfContainer != "" {
-		ids := exactCandidates(containers, cfg.SelfContainer, "")
-		if len(ids) == 1 {
-			info, e := cli.ContainerInspect(ctx, ids[0])
-			if e == nil && info.ContainerJSONBase != nil && info.Config != nil {
-				s.data.CollectorContainerID = info.ID
-				s.data.CollectorImage = inspectImage(ctx, cli, info.Image, info.Config.Image)
+		if ids := exactCandidates(containers, cfg.SelfContainer, ""); len(ids) == 1 {
+			if info, e := cli.ContainerInspect(ctx, ids[0]); e == nil && usableInspect(info) {
+				observer = append(observer, containerAttributes(ctx, cli, info)...)
 			}
 		}
 	}
@@ -187,76 +229,45 @@ func discover(ctx context.Context, cfg Config, clock *Clock, process string, cli
 	selected := map[string]map[string]bool{}
 	hostID := ""
 	if cfg.HostNamespace != "" {
-		id, nsInfo, e := namespaceIdentity(cfg.HostNamespace)
+		id, e := namespaceID(cfg.HostNamespace)
 		if e != nil {
 			return nil, fmt.Errorf("host namespace: %w", e)
 		}
 		hostID = id
-		nsInfo.IsHost = true
-		s.data.Namespaces = append(s.data.Namespaces, nsInfo)
 		paths[id] = cfg.HostNamespace
 		selected[id] = names(cfg.HostInterfaces)
+		observer = append(observer, attribute.String("brakebear.host.netns.id", id))
 	}
-	seenContainers := map[string]bool{}
+	owners := map[string][]string{}
+	services := make([]resolvedService, 0, len(cfg.Services))
 	for _, selection := range cfg.Services {
-		service := Service{
-			ServiceID:    selection.ID,
-			NodeID:       selection.NodeID,
-			Role:         selection.Role,
-			Resolution:   "absent",
-			ContainerIDs: []string{},
-			NamespaceIDs: []string{},
-			Attribution:  wireUnknown,
-		}
-		service.Selection.Kind = "exact_name"
-		service.Selection.Reference = selection.ContainerName
+		kind, reference := "exact_name", selection.ContainerName
 		if selection.ContainerID != "" {
-			service.Selection.Kind = "container_id"
-			service.Selection.Reference = selection.ContainerID
+			kind, reference = "container_id", selection.ContainerID
 		}
+		svc := resolvedService{attrs: []attribute.KeyValue{
+			attribute.String("brakebear.service.id", selection.ID),
+			attribute.String("brakebear.service.selector.kind", kind),
+			attribute.String("brakebear.service.selector", reference),
+		}}
+		resolution := "absent"
 		ids := exactCandidates(containers, selection.ContainerName, selection.ContainerID)
-		if len(ids) == 0 {
-			s.data.Coverage.NamespaceDiscovery = wirePartial
-		}
 		if len(ids) > 1 {
-			service.Resolution = "ambiguous"
-			s.data.Coverage.NamespaceDiscovery = wirePartial
-		} else if len(ids) == 1 {
+			resolution = "ambiguous"
+		}
+		if len(ids) == 1 {
+			resolution = statusUnavailable
 			info, e := cli.ContainerInspect(ctx, ids[0])
-			if e != nil || info.ContainerJSONBase == nil || info.State == nil || info.State.Pid <= 0 || info.Config == nil || info.HostConfig == nil {
-				service.Resolution = wireUnavailable
-				s.data.Coverage.NamespaceDiscovery = wirePartial
-			} else {
+			if e == nil && usableInspect(info) {
 				path := fmt.Sprintf("/proc/%d/ns/net", info.State.Pid)
-				id, n, e := namespaceIdentity(path)
-				if e != nil {
-					service.Resolution = wireUnavailable
-					s.data.Coverage.NamespaceDiscovery = wirePartial
-				} else {
-					service.Resolution = "resolved"
-					service.ContainerIDs = []string{info.ID}
-					service.NamespaceIDs = []string{id}
-					service.Attribution = "dedicated_namespace"
-					mode := string(info.HostConfig.NetworkMode)
-					wireMode := wireOther
-					switch {
-					case mode == wireHost:
-						wireMode = wireHost
-						service.Attribution = wireSharedNamespace
-					case mode == "bridge" || mode == "default":
-						wireMode = "bridge"
-					case mode == wireNone:
-						wireMode = wireNone
-					case strings.HasPrefix(mode, "container:"):
-						wireMode = "shared_container"
-						service.Attribution = wireSharedNamespace
-					}
-					if id == hostID {
-						service.Attribution = wireSharedNamespace
-						n.IsHost = true
-					}
+				if id, e := namespaceID(path); e == nil {
+					resolution = statusResolved
+					svc.netns = id
+					svc.container = strings.TrimPrefix(info.Name, "/")
+					svc.attrs = append(svc.attrs, keyNetns.String(id))
+					svc.attrs = append(svc.attrs, containerAttributes(ctx, cli, info)...)
+					owners[id] = append(owners[id], svc.container)
 					if _, exists := paths[id]; !exists {
-						s.data.Namespaces = append(s.data.Namespaces, n)
 						paths[id] = path
 						selected[id] = names(selection.Interfaces)
 					} else {
@@ -264,94 +275,111 @@ func discover(ctx context.Context, cfg Config, clock *Clock, process string, cli
 							selected[id][name] = true
 						}
 					}
-					for i := range s.data.Namespaces {
-						if s.data.Namespaces[i].ID == id {
-							s.data.Namespaces[i].ServiceIDs = append(s.data.Namespaces[i].ServiceIDs, service.ServiceID)
-						}
-					}
-					if !seenContainers[info.ID] {
-						started, e := time.Parse(time.RFC3339Nano, info.State.StartedAt)
-						if e != nil {
-							return nil, fmt.Errorf("discover: %w", e)
-						}
-						s.data.Containers = append(s.data.Containers, Container{
-							ID:            info.ID,
-							Name:          strings.TrimPrefix(info.Name, "/"),
-							StartedUnixNS: ns(started.UnixNano()),
-							NetworkMode:   wireMode,
-							NamespaceID:   id,
-							Image:         inspectImage(ctx, cli, info.Image, info.Config.Image),
-						})
-						seenContainers[info.ID] = true
-					}
 				}
 			}
 		}
-		s.data.Services = append(s.data.Services, service)
+		if resolution != statusResolved {
+			namespaces = statusPartial
+		}
+		svc.attrs = append(svc.attrs, attribute.String("brakebear.service.resolution", resolution))
+		services = append(services, svc)
 	}
 	if len(paths) > 16 {
 		return nil, errors.New("namespace bound exceeded")
 	}
-	for i := range s.data.Services {
-		for _, n := range s.data.Namespaces {
-			if len(n.ServiceIDs) > 1 || n.IsHost {
-				for _, id := range s.data.Services[i].NamespaceIDs {
-					if id == n.ID {
-						s.data.Services[i].Attribution = wireSharedNamespace
-					}
-				}
+	for _, svc := range services {
+		attribution := "unknown"
+		if svc.netns != "" {
+			attribution = "dedicated_namespace"
+			if len(owners[svc.netns]) > 1 || svc.netns == hostID {
+				attribution = "shared_namespace"
 			}
 		}
+		attrs := append(slices.Clone(svc.attrs), attribute.String("brakebear.service.attribution", attribution))
+		s.info = append(s.info, infoPoint{"brakebear.service.info", attribute.NewSet(attrs...)})
 	}
 	ids := make([]string, 0, len(paths))
 	for id := range paths {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	found := map[string]bool{}
 	for _, id := range ids {
-		if id == hostID && len(cfg.HostInterfaces) == 0 && len(selected[id]) == 0 {
+		if id == hostID && len(selected[id]) == 0 {
 			continue
 		}
 		reader, e := openKernel(paths[id])
 		if e != nil {
-			s.data.Coverage.NamespaceDiscovery = wirePartial
-			s.data.Coverage.ChangeMonitor = wireUnavailable
+			namespaces, monitor = statusPartial, statusUnavailable
 			continue
 		}
-		nr := &namespaceReader{id: id, reader: reader, objects: map[string]kernelObject{}, sourceKeys: map[string]string{}}
+		nr := &namespaceReader{id: id, reader: reader, objects: map[string]kernelObject{}}
 		s.readers = append(s.readers, nr)
 		objects, e := reader.Read(time.Now().Add(100 * time.Millisecond))
 		if e != nil {
-			s.data.Coverage.NamespaceDiscovery = wirePartial
+			namespaces = statusPartial
 			continue
 		}
-		s.addObjects(nr, objects, selected[id], id == hostID, clock.Point())
-	}
-	if len(cfg.HostInterfaces) > 0 {
-		s.data.Coverage.HostUplinkDiscovery = wirePartial
-		found := 0
-		for _, i := range s.data.Interfaces {
-			if i.NamespaceID == hostID && selected[hostID][i.Name] {
-				found++
+		owner := ""
+		if id != hostID && len(owners[id]) == 1 {
+			owner = owners[id][0]
+		}
+		for _, name := range s.addObjects(nr, objects, selected[id], id == hostID, owner) {
+			if id == hostID {
+				found[name] = true
 			}
 		}
-		if found == len(cfg.HostInterfaces) {
-			s.data.Coverage.HostUplinkDiscovery = wireComplete
+	}
+	if len(cfg.HostInterfaces) > 0 {
+		hostInterfaces = statusComplete
+		for _, name := range cfg.HostInterfaces {
+			if !found[name] {
+				hostInterfaces = statusPartial
+			}
 		}
 	}
-	s.data.ObservedAt = clock.Point()
-	s.activeFrom = parseNS(s.data.ObservedAt.MonoNS)
+	if s.excluded > 0 {
+		namespaces = statusPartial
+	}
+	observer = append(observer,
+		attribute.String("brakebear.discovery.namespaces", namespaces),
+		attribute.String("brakebear.discovery.host_interfaces", hostInterfaces),
+		attribute.String("brakebear.discovery.change_monitor", monitor),
+	)
+	s.info = append(s.info, infoPoint{metricObserverInfo, attribute.NewSet(observer...)})
+	s.fingerprint = s.identity()
 	success = true
 	return s, nil
 }
 
-func namespaceIdentity(path string) (string, Namespace, error) {
+func (s *snapshot) identity() string {
+	parts := []string{}
+	for _, p := range s.info {
+		parts = append(parts, p.name+"{"+p.attrs.Encoded(attribute.DefaultEncoder())+"}")
+	}
+	for _, nr := range s.readers {
+		for _, src := range nr.sources {
+			parts = append(parts, src.key+"{"+src.attrs.Encoded(attribute.DefaultEncoder())+src.rx.Encoded(attribute.DefaultEncoder())+"}")
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\n")
+}
+
+func namespaceID(path string) (string, error) {
 	var stat syscall.Stat_t
 	if err := syscall.Stat(path, &stat); err != nil {
-		return "", Namespace{}, fmt.Errorf("namespaceIdentity: %w", err)
+		return "", fmt.Errorf("namespaceID: %w", err)
 	}
-	id := fmt.Sprintf("ns-%x-%x", stat.Dev, stat.Ino)
-	return id, Namespace{ID: id, Inode: decimal(stat.Ino), Device: decimal(stat.Dev), ServiceIDs: []string{}}, nil
+	return fmt.Sprintf("ns-%x-%x", stat.Dev, stat.Ino), nil
+}
+
+func bootID() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func names(values []string) map[string]bool {
@@ -362,134 +390,77 @@ func names(values []string) map[string]bool {
 	return out
 }
 
-var (
-	//nolint:gochecknoglobals // Immutable metric vocabulary.
-	linkMetrics = []string{wireRXBytes, "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors"}
-	//nolint:gochecknoglobals // Immutable metric vocabulary.
-	tcMetrics = []string{"bytes", wirePackets, wireDrops, wireOverlimits, "requeues", wireBacklogBytes, wireQlenPackets}
-)
-
-func sourceMetrics(o kernelObject) []Metric {
-	list := tcMetrics
-	if o.kind == wireLink {
-		list = linkMetrics
+func trafficDirection(scope, tcKind string) string {
+	if scope == scopeIFB || tcKind == kindIngress || tcKind == "clsact" {
+		return directionReceive
 	}
-	result := make([]Metric, 0, len(list))
-	for _, name := range list {
-		m := Metric{Name: name, Kind: wireCounter, Unit: wirePackets, Availability: wireNotExposed}
-		if strings.Contains(name, "bytes") {
-			m.Unit = "bytes"
-		}
-		if name == wireOverlimits {
-			m.Unit = "events"
-		}
-		if name == wireBacklogBytes || name == wireQlenPackets {
-			m.Kind = "gauge"
-		}
-		if v, ok := o.values[name]; ok {
-			m.Availability = wireAvailable
-			m.WidthBits = v.width
-		}
-		result = append(result, m)
-	}
-	return result
+	return directionTransmit
 }
 
-//nolint:gocyclo,cyclop,funlen // Build descriptors and explicit bounded coverage in one pass.
-func (s *snapshot) addObjects(nr *namespaceReader, objects []kernelObject, selected map[string]bool, host bool, at Point) {
-	ifaceIDs := map[int]string{}
+//nolint:gocyclo,cyclop,funlen // Build interface and source descriptors with explicit bounds in one pass.
+func (s *snapshot) addObjects(nr *namespaceReader, objects []kernelObject, selected map[string]bool, host bool, owner string) []string {
+	ifaces := map[int]*iface{}
+	found := []string{}
 	for _, o := range objects {
-		if o.kind != wireLink || o.name == "lo" {
+		if o.kind != kindLink || o.name == "lo" {
 			continue
 		}
-		if len(selected) > 0 && !selected[o.name] && o.linkKind != wireIfb {
+		if len(selected) > 0 && !selected[o.name] && o.linkKind != scopeIFB {
 			continue
 		}
-		if len(s.data.Interfaces) >= 32 {
-			s.exclude()
+		if s.interfaces >= maxInterfaces {
+			s.excluded++
 			continue
 		}
-		id := nr.id + "/if-" + strconv.Itoa(o.index)
-		ifaceIDs[o.index] = id
 		scope := "container"
 		if host {
-			scope = "host_uplink"
+			scope = scopeHost
 		}
-		if o.linkKind == wireIfb {
-			scope = wireIfb
+		if o.linkKind == scopeIFB {
+			scope = scopeIFB
 		}
-		s.data.Interfaces = append(
-			s.data.Interfaces,
-			Interface{
-				ID:               id,
-				NamespaceID:      nr.id,
-				Ifindex:          int64(o.index),
-				Name:             o.name,
-				Kind:             o.linkKind,
-				Scope:            scope,
-				MasterID:         missing(wireUnknown),
-				PeerID:           missing(wireUnknown),
-				RedirectFromID:   missing(wireUnknown),
-				DockerNetworkIDs: []string{},
-				Discovery:        "configured",
-			},
-		)
+		attrs := []attribute.KeyValue{keyNetns.String(nr.id), keyInterface.String(o.name), attribute.String("brakebear.interface.scope", scope)}
+		if owner != "" {
+			attrs = append(attrs, attribute.String("container.name", owner))
+		}
+		ifaces[o.index] = &iface{index: o.index, name: o.name, attrs: attrs, kind: o.linkKind, scope: scope}
+		found = append(found, o.name)
+		s.interfaces++
 	}
 	for _, o := range objects {
-		iface, ok := ifaceIDs[o.index]
+		ifc, ok := ifaces[o.index]
 		if !ok {
 			continue
 		}
-		if len(s.data.Sources) >= MaxSources {
-			s.exclude()
+		if s.sources >= MaxSources {
+			s.excluded++
 			continue
 		}
-		id := nr.id + "/" + o.key
-		src := Source{
-			ID:               id,
-			Generation:       uuidString(),
-			InterfaceID:      iface,
-			Kind:             o.kind,
-			TCHandle:         missing(wireNotApplicable),
-			TCParent:         missing(wireNotApplicable),
-			TCKind:           missing(wireNotApplicable),
-			TrafficScope:     wireUnknown,
-			ServiceDirection: wireUnknown,
-			Metrics:          sourceMetrics(o),
-			ContinuityReason: "first_observed",
-		}
-		src.Config.ObservedAt = at
-		src.Config.Parameters = o.params
-		src.Config.Status = wirePartial
-		src.Config.DetailGap = "missing_attributes"
-		if o.kind == wireLink {
-			src.TrafficScope = wireAll
-			src.ServiceDirection = "both"
-			src.Config.Status = wireNotApplicable
-			src.Config.DetailGap = wireNotApplicable
-			if len(o.params) > 0 {
-				src.Config.Status = wirePartial
-				src.Config.DetailGap = "missing_attributes"
-			}
+		src := &source{key: o.key, kind: o.kind, configDue: true}
+		if o.kind == kindLink {
+			src.attrs = attribute.NewSet(ifc.attrs...)
+			src.rx = attribute.NewSet(append(slices.Clone(ifc.attrs), keyDirection.String(directionReceive))...)
+			src.tx = attribute.NewSet(append(slices.Clone(ifc.attrs), keyDirection.String(directionTransmit))...)
 		} else {
-			src.TCHandle = tcHandle(o.handle)
-			src.TCParent = tcParent(o.parent)
-			src.TCKind = o.tcKind
-			if len(o.params) == 0 {
-				src.Config.DetailGap = "unsupported_kind"
-			}
+			src.attrs = attribute.NewSet(append(slices.Clone(ifc.attrs),
+				attribute.String("brakebear.tc.kind", o.tcKind),
+				attribute.String("brakebear.tc.handle", tcHandle(o.handle)),
+				attribute.String("brakebear.tc.parent", tcParent(o.parent)),
+				keyDirection.String(trafficDirection(ifc.scope, o.tcKind)),
+			)...)
 		}
-		// Class numbers alone cannot prove exemption or ownership. Classifier readback
-		// must establish that before downstream attribution calls a class restricted.
-		s.data.Sources = append(s.data.Sources, src)
 		nr.objects[o.key] = o
-		nr.sourceKeys[id] = o.key
+		nr.sources = append(nr.sources, src)
+		s.sources++
 	}
-	s.readClassifiers(nr, objects, at)
-}
-
-func (s *snapshot) exclude() {
-	s.data.Coverage.ExcludedSources++
-	s.data.Coverage.ExclusionReason = "source_limit"
-	s.data.Coverage.NamespaceDiscovery = wirePartial
+	s.readClassifiers(nr, objects, ifaces)
+	for _, ifc := range ifaces {
+		attrs := append(slices.Clone(ifc.attrs),
+			attribute.Int("brakebear.interface.index", ifc.index), attribute.String("brakebear.interface.kind", ifc.kind))
+		if ifc.redirectFrom != "" {
+			attrs = append(attrs, attribute.String("brakebear.interface.redirect_from", ifc.redirectFrom))
+		}
+		s.info = append(s.info, infoPoint{"brakebear.interface.info", attribute.NewSet(attrs...)})
+	}
+	return found
 }

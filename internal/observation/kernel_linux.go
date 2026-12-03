@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,10 +18,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type kernelValue struct {
-	value uint64
-	width int
-}
 type kernelObject struct {
 	key      string
 	kind     string
@@ -34,9 +29,9 @@ type kernelObject struct {
 	handle   uint32
 	parent   uint32
 	tcKind   string
-	values   map[string]kernelValue
-	params   []Parameter
-	options  string // raw options identity; never exported
+	values   map[string]uint64
+	params   map[string]uint64
+	options  string
 }
 
 type kernelReader struct {
@@ -65,8 +60,6 @@ func openKernel(path string) (*kernelReader, error) {
 }
 func (r *kernelReader) Close() { r.socket.Close(); r.monitor.Close() }
 
-// Changed drains a bounded notification stream. A gap/error forces rediscovery
-// and fresh generations; notification messages are never interpreted as counters.
 func (r *kernelReader) Changed() (bool, error) {
 	fd := r.monitor.GetFd()
 	if fd < 0 || fd > math.MaxInt32 {
@@ -102,7 +95,7 @@ func (r *kernelReader) dump(kind int, deadline time.Time) ([][]byte, error) {
 	return r.dumpAt(kind, 0, 0, deadline)
 }
 
-//nolint:funcorder,gocognit,gocyclo,cyclop,funlen // Bounded wire transition; helpers are kept beside their phase.
+//nolint:funcorder,gocognit,gocyclo,cyclop,funlen // One bounded netlink dump with its failure paths.
 func (r *kernelReader) dumpAt(kind, index int, parent uint32, deadline time.Time) ([][]byte, error) {
 	if index < 0 || index > math.MaxInt32 {
 		return nil, errors.New("invalid interface index")
@@ -178,7 +171,7 @@ func (r *kernelReader) dumpAt(kind, index int, parent uint32, deadline time.Time
 	}
 }
 
-//nolint:gocyclo,cyclop // Keep the bounded wire/lifecycle transition and its failure paths together.
+//nolint:gocyclo,cyclop // One bounded read of links, qdiscs and classes.
 func (r *kernelReader) Read(deadline time.Time) ([]kernelObject, error) {
 	objects := []kernelObject{}
 	for _, kind := range []int{unix.RTM_GETLINK, unix.RTM_GETQDISC} {
@@ -203,7 +196,7 @@ func (r *kernelReader) Read(deadline time.Time) ([]kernelObject, error) {
 	// returns no classes. Query each interface that has a classful qdisc.
 	indices := map[int]bool{}
 	for _, o := range objects {
-		if o.kind == wireQdisc && (o.tcKind == wireHtb || o.tcKind == "hfsc" || o.tcKind == "prio" || o.tcKind == "drr") {
+		if o.kind == kindQdisc && (o.tcKind == kindHTB || o.tcKind == "hfsc" || o.tcKind == "prio" || o.tcKind == "drr") {
 			indices[o.index] = true
 		}
 	}
@@ -239,7 +232,7 @@ func attributes(b []byte) (map[uint16][]byte, error) {
 }
 func cstring(b []byte) string { return strings.TrimRight(string(b), "\x00") }
 func parseLink(b []byte) (kernelObject, error) {
-	o := kernelObject{kind: wireLink, values: map[string]kernelValue{}, params: []Parameter{}}
+	o := kernelObject{kind: kindLink, values: map[string]uint64{}, params: map[string]uint64{}}
 	if len(b) < 16 {
 		return o, errors.New("short ifinfomsg")
 	}
@@ -267,14 +260,13 @@ func parseLink(b []byte) (kernelObject, error) {
 		o.peer = int(binary.NativeEndian.Uint32(v))
 	}
 	if v := attrs[unix.IFLA_TXQLEN]; len(v) >= 4 {
-		o.params = append(o.params, parameter("tx_queue_len_packets", uint64(binary.NativeEndian.Uint32(v))))
+		o.params[paramTxQueueLen] = uint64(binary.NativeEndian.Uint32(v))
 	}
-	// Presence and width come from the actual attributes, never zero-filled wrappers.
 	stat, width := attrs[unix.IFLA_STATS64], 8
 	if len(stat) < 8*8 {
 		stat, width = attrs[unix.IFLA_STATS], 4
 	}
-	names := []string{"rx_packets", "tx_packets", wireRXBytes, "tx_bytes", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"}
+	names := []string{valueRxPackets, valueTxPackets, valueRxBytes, valueTxBytes, valueRxErrors, valueTxErrors, valueRxDropped, valueTxDropped}
 	for i, name := range names {
 		offset := i * width
 		if len(stat) < offset+width {
@@ -286,15 +278,15 @@ func parseLink(b []byte) (kernelObject, error) {
 		} else {
 			n = uint64(binary.NativeEndian.Uint32(stat[offset:]))
 		}
-		o.values[name] = kernelValue{n, width * 8}
+		o.values[name] = n
 	}
 	return o, nil
 }
 
 func parseTC(b []byte, class bool) (kernelObject, error) {
-	o := kernelObject{kind: wireQdisc, values: map[string]kernelValue{}, params: []Parameter{}}
+	o := kernelObject{kind: kindQdisc, values: map[string]uint64{}}
 	if class {
-		o.kind = wireClass
+		o.kind = kindClass
 	}
 	if len(b) < 20 {
 		return o, errors.New("short tcmsg")
@@ -310,13 +302,13 @@ func parseTC(b []byte, class bool) (kernelObject, error) {
 	o.tcKind = cstring(attrs[nl.TCA_KIND])
 	o.options = string(attrs[nl.TCA_OPTIONS])
 	if v := attrs[nl.TCA_STATS]; len(v) >= 32 {
-		o.values["bytes"] = kernelValue{binary.NativeEndian.Uint64(v), 64}
-		for i, name := range []string{wirePackets, wireDrops, wireOverlimits} {
-			o.values[name] = kernelValue{uint64(binary.NativeEndian.Uint32(v[8+i*4:])), 32}
+		o.values[valueBytes] = binary.NativeEndian.Uint64(v)
+		for i, name := range []string{valuePackets, valueDrops, valueOverlimits} {
+			o.values[name] = uint64(binary.NativeEndian.Uint32(v[8+i*4:]))
 		}
-		o.values[wireQlenPackets] = kernelValue{uint64(binary.NativeEndian.Uint32(v[28:])), 32}
+		o.values[valueQlen] = uint64(binary.NativeEndian.Uint32(v[28:]))
 		if len(v) >= 36 {
-			o.values[wireBacklogBytes] = kernelValue{uint64(binary.NativeEndian.Uint32(v[32:])), 32}
+			o.values[valueBacklog] = uint64(binary.NativeEndian.Uint32(v[32:]))
 		}
 	}
 	if v := attrs[nl.TCA_STATS2]; len(v) > 0 {
@@ -325,15 +317,15 @@ func parseTC(b []byte, class bool) (kernelObject, error) {
 			return o, fmt.Errorf("parseTC: %w", e)
 		}
 		if a := stats[nl.TCA_STATS_BASIC]; len(a) >= 12 {
-			o.values["bytes"] = kernelValue{binary.NativeEndian.Uint64(a), 64}
-			o.values[wirePackets] = kernelValue{uint64(binary.NativeEndian.Uint32(a[8:])), 32}
+			o.values[valueBytes] = binary.NativeEndian.Uint64(a)
+			o.values[valuePackets] = uint64(binary.NativeEndian.Uint32(a[8:]))
 		}
 		if a := stats[nl.TCA_STATS_PKT64]; len(a) >= 8 {
-			o.values[wirePackets] = kernelValue{binary.NativeEndian.Uint64(a), 64}
+			o.values[valuePackets] = binary.NativeEndian.Uint64(a)
 		}
 		if a := stats[nl.TCA_STATS_QUEUE]; len(a) >= 20 {
-			for i, name := range []string{wireQlenPackets, wireBacklogBytes, wireDrops, "requeues", wireOverlimits} {
-				o.values[name] = kernelValue{uint64(binary.NativeEndian.Uint32(a[i*4:])), 32}
+			for i, name := range []string{valueQlen, valueBacklog, valueDrops, valueRequeues, valueOverlimits} {
+				o.values[name] = uint64(binary.NativeEndian.Uint32(a[i*4:]))
 			}
 		}
 	}
@@ -341,14 +333,10 @@ func parseTC(b []byte, class bool) (kernelObject, error) {
 	return o, nil
 }
 
-func parameter(name string, n uint64) Parameter {
-	return Parameter{Name: name, Value: decimal(n), Source: "kernel_netlink"}
-}
-
-//nolint:gocognit,gocyclo,cyclop // Keep the bounded wire/lifecycle transition and its failure paths together.
-func parseParameters(kind string, options []byte, class bool) []Parameter {
-	result := []Parameter{}
-	if kind == wireHtb && class {
+//nolint:gocognit,gocyclo,cyclop // One readback per supported qdisc kind.
+func parseParameters(kind string, options []byte, class bool) map[string]uint64 {
+	result := map[string]uint64{}
+	if kind == kindHTB && class {
 		attrs, err := attributes(options)
 		if err != nil {
 			return result
@@ -363,47 +351,41 @@ func parseParameters(kind string, options []byte, class bool) []Parameter {
 				ceil = binary.NativeEndian.Uint64(b)
 			}
 			if rate <= ^uint64(0)/8 {
-				result = append(result, parameter("rate_bps", rate*8))
+				result[paramRate] = rate * 8
 			}
 			if ceil <= ^uint64(0)/8 {
-				result = append(result, parameter("ceil_bps", ceil*8))
+				result[paramCeil] = ceil * 8
 			}
-			result = append(result, parameter("quantum_bytes", uint64(opt.Quantum)))
-			// Buffer/cbuffer are scheduler ticks, not bytes. Convert using the
-			// kernel psched scale as tc does; omit when that scale is unavailable.
+			result[paramQuantum] = uint64(opt.Quantum)
 			if n, ok := burstBytes(rate, opt.Buffer, netlink.TickInUsec()); ok {
-				result = append(result, parameter("burst_bytes", n))
+				result[paramBurst] = n
 			}
 			if n, ok := burstBytes(ceil, opt.Cbuffer, netlink.TickInUsec()); ok {
-				result = append(result, parameter("cburst_bytes", n))
+				result[paramCburst] = n
 			}
 		}
 	}
 	if kind == "netem" && len(options) >= 24 {
-		result = append(result, parameter("queue_limit_packets", uint64(binary.NativeEndian.Uint32(options[4:]))))
-		result = append(result, parameter("netem_loss_ppm", uint64(binary.NativeEndian.Uint32(options[8:]))*1_000_000/0xffffffff))
+		result[paramLimitPackets] = uint64(binary.NativeEndian.Uint32(options[4:]))
+		result[paramLoss] = uint64(binary.NativeEndian.Uint32(options[8:]))
 		if attrs, err := attributes(options[24:]); err == nil {
-			// Modern netem latency/jitter attributes carry exact nanoseconds.
-			for typ, name := range map[uint16]string{10: "netem_delay_ns", 11: "netem_jitter_ns"} {
+			for typ, name := range map[uint16]string{netemLatency64: paramDelay, netemJitter64: paramJitter} {
 				if v := attrs[typ]; len(v) >= 8 {
-					result = append(result, parameter(name, binary.NativeEndian.Uint64(v)))
+					result[name] = binary.NativeEndian.Uint64(v)
 				}
 			}
 		}
 	}
-	if (kind == wirePFIFO || kind == wireBFIFO || kind == "pfifo_head_drop") && len(options) >= 4 {
-		name := "queue_limit_packets"
-		if kind == wireBFIFO {
-			name = "queue_limit_bytes"
+	if (kind == kindPFIFO || kind == kindBFIFO || kind == "pfifo_head_drop") && len(options) >= 4 {
+		name := paramLimitPackets
+		if kind == kindBFIFO {
+			name = paramLimitBytes
 		}
-		result = append(result, parameter(name, uint64(binary.NativeEndian.Uint32(options))))
+		result[name] = uint64(binary.NativeEndian.Uint32(options))
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
 
-// burstBytes reports the effective byte allowance reconstructed from the
-// kernel token-time budget (rounded down), not an original CLI argument.
 func burstBytes(rate uint64, ticks uint32, ticksPerUsec float64) (uint64, bool) {
 	if ticksPerUsec <= 0 || math.IsInf(ticksPerUsec, 0) || math.IsNaN(ticksPerUsec) {
 		return 0, false
@@ -414,13 +396,20 @@ func burstBytes(rate uint64, ticks uint32, ticksPerUsec float64) (uint64, bool) 
 	}
 	return uint64(value), true
 }
-func tcHandle(n uint32) string { return fmt.Sprintf("%x:%x", n>>16, n&0xffff) }
+
+func tcHandle(n uint32) string {
+	if n&0xffff == 0 {
+		return fmt.Sprintf("%x:", n>>16)
+	}
+	return fmt.Sprintf("%x:%x", n>>16, n&0xffff)
+}
+
 func tcParent(n uint32) string {
 	if n == 0xffffffff {
 		return "root"
 	}
 	if n == 0xfffffff1 {
-		return wireIngress
+		return kindIngress
 	}
 	return tcHandle(n)
 }

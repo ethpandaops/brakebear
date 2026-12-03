@@ -14,20 +14,15 @@ func TestCollectOnlyConfigWithoutShapingTargets(t *testing.T) {
 observation:
   enabled: true
   collect_only: true
-  host_id: fixture
-  network: fixture-net
-  instrumentation_revision: fixture-revision
   host_namespace: /proc/1/ns/net
   host_interfaces: [eth0]
   provider_caps:
-    - direction: upload
-      bps: "50000000"
+    - direction: transmit
+      bps: 50000000
       meaning: advertised_maximum
       scope: instance
       source_ref: fixture-provider-doc
-      verified_unix_ns: "1800000000000000000"
-      valid_from_unix_ns: {missing: unknown}
-      valid_until_unix_ns: {missing: unknown}
+      verified_unix_ns: 1800000000000000000
 `
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
@@ -40,7 +35,7 @@ observation:
 		t.Fatal("observation config not decoded")
 	}
 	providerCap := cfg.Observation.ProviderCaps[0]
-	if providerCap.SourceRef != "fixture-provider-doc" || providerCap.VerifiedUnixNS != "1800000000000000000" {
+	if providerCap.SourceRef != "fixture-provider-doc" || providerCap.VerifiedUnixNS != 1800000000000000000 || providerCap.BPS != 50_000_000 {
 		t.Fatal("snake-case provider facts lost")
 	}
 }
@@ -60,7 +55,7 @@ func TestObservationPilotKeepsShaping(t *testing.T) {
 
 func TestObservationFailureDoesNotInvalidateShaping(t *testing.T) {
 	for _, observation := range []string{
-		"enabled: true\n  host_id: missing-other-fields",
+		"enabled: true\n  self_container: missing-selection",
 		"enabled: true\n  services: wrong-type",
 	} {
 		path := filepath.Join(t.TempDir(), "config.yaml")

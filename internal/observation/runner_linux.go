@@ -4,38 +4,58 @@ package observation
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
-	"reflect"
-	"sort"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/docker/docker/client"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink/nl"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
 	"golang.org/x/sys/unix"
 )
 
+const (
+	scopeName         = "github.com/ethpandaops/brakebear/internal/observation"
+	reconcileInterval = 30 * time.Second
+	readTimeout       = 100 * time.Millisecond
+)
+
+type health struct {
+	readFailures, invalidations, skipped, reconciliations, failures, clockSteps, exportFailures metric.Int64Counter
+	readDuration                                                                                metric.Float64Histogram
+}
+
 type Runner struct {
-	discoverSnapshot func(context.Context) (*snapshot, error)
 	cfg              Config
-	clock            *Clock
-	process          string
-	health           *Health
-	exporter         *Exporter
+	log              logrus.FieldLogger
 	docker           *client.Client
+	provider         *sdkmetric.MeterProvider
+	discoverSnapshot func(context.Context) (*snapshot, error)
+	interval         time.Duration
+	health           health
+	warnings         warningLimiter
+	invalidate       chan struct{}
 	cancel           context.CancelFunc
 	done             chan struct{}
-	log              logrus.FieldLogger
-	warnings         warningLimiter
-	metrics          *http.Server
-	seq              int64
+
+	mu      sync.Mutex
+	current *snapshot
+	failed  bool
+	last    time.Time
 }
 
 func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, error) {
@@ -45,60 +65,159 @@ func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, er
 	if !cfg.Enabled {
 		return nil, nil //nolint:nilnil // Disabled observation creates no runner.
 	}
-	transport, err := NewTransport()
+	res, err := newResource(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("Start: %w", err)
 	}
-	h := NewHealth()
-	exporter, err := NewExporter(cfg.HostID, transport, h)
+	exporter, err := newExporter(ctx)
 	if err != nil {
-		_ = transport.Close()
 		return nil, fmt.Errorf("Start: %w", err)
 	}
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
-		_ = transport.Close()
 		return nil, fmt.Errorf("Start: %w", err)
 	}
-	r := &Runner{
-		cfg:      cfg,
-		clock:    NewClock(),
-		process:  uuidString(),
-		health:   h,
-		exporter: exporter,
-		docker:   cli,
-		done:     make(chan struct{}),
-		log:      log,
+	r := newRunner(cfg, log)
+	r.docker = cli
+	r.provider = sdkmetric.NewMeterProvider(
+		sdkmetric.WithResource(res),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithProducer(r))),
+	)
+	r.health = newHealth(ctx, r.provider.Meter(scopeName))
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		r.health.exportFailures.Add(ctx, 1)
+		r.warnings.warn(log, "Observation export failed", err)
+	}))
+	observer := []attribute.KeyValue{}
+	for _, kv := range res.Attributes() {
+		if !strings.HasPrefix(string(kv.Key), "telemetry.sdk.") {
+			observer = append(observer, kv)
+		}
+	}
+	r.discoverSnapshot = func(c context.Context) (*snapshot, error) {
+		return discover(c, cfg, cli, observer)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
-	if cfg.MetricsAddress == "" {
-		cfg.MetricsAddress = "127.0.0.1:9106"
-	}
-	if cfg.MetricsAddress != "" {
-		listener, e := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.MetricsAddress)
-		if e != nil {
-			cancel()
-			_ = cli.Close()
-			_ = transport.Close()
-			return nil, fmt.Errorf("Start: %w", e)
-		}
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.HandlerFor(h.Registry, promhttp.HandlerOpts{}))
-		r.metrics = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go r.guarded("metrics", func() {
-			if e := r.metrics.Serve(listener); e != nil && !errors.Is(e, http.ErrServerClosed) {
-				log.WithError(e).Warn("Observation metrics stopped")
-			}
-		})
-	}
-	h.Enabled.Set(1)
-	h.Running.Set(1)
-	exporter.log = log
-	exporter.onFailure = func() { r.fail("exporter") }
-	exporter.Start() //nolint:contextcheck // Exporter has its own bounded shutdown-flush context.
-	go r.guarded("sampler", func() { r.run(runCtx) })
+	go r.guarded(runCtx, "discovery", func() { r.discoverLoop(runCtx) })
 	return r, nil
+}
+
+func newRunner(cfg Config, log logrus.FieldLogger) *Runner {
+	return &Runner{
+		cfg: cfg, log: log, interval: exportInterval(), invalidate: make(chan struct{}, 1), done: make(chan struct{}),
+		cancel: func() {},
+	}
+}
+
+func newHealth(ctx context.Context, m metric.Meter) health {
+	counter := func(name, unit string) metric.Int64Counter {
+		c, _ := m.Int64Counter(name, metric.WithUnit(unit))
+		return c
+	}
+	h := health{
+		readFailures:    counter("brakebear.observer.read.failures", "{read}"),
+		invalidations:   counter("brakebear.observer.invalidations", "{invalidation}"),
+		skipped:         counter("brakebear.observer.collections.skipped", "{collection}"),
+		reconciliations: counter("brakebear.observer.reconciliations", "{reconciliation}"),
+		failures:        counter("brakebear.observer.failures", "{failure}"),
+		clockSteps:      counter("brakebear.observer.clock_steps", "{step}"),
+		exportFailures:  counter("brakebear.observer.export.failures", "{export}"),
+	}
+	h.readDuration, _ = m.Float64Histogram("brakebear.observer.read.duration", metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1))
+	for _, c := range []metric.Int64Counter{h.skipped, h.clockSteps, h.exportFailures} {
+		c.Add(ctx, 0)
+	}
+	return h
+}
+
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" {
+			return s.Value
+		}
+	}
+	if info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return ""
+}
+
+func newResource(ctx context.Context) (*resource.Resource, error) {
+	attrs := []attribute.KeyValue{
+		attribute.String("service.name", "brakebear"),
+		attribute.String("service.instance.id", uuid.NewString()),
+	}
+	if v := buildVersion(); v != "" {
+		attrs = append(attrs, attribute.String("service.version", v))
+	}
+	if id := bootID(); id != "" {
+		attrs = append(attrs, attribute.String("host.boot.id", id))
+	}
+	res, err := resource.New(ctx, resource.WithAttributes(attrs...), resource.WithTelemetrySDK(), resource.WithFromEnv())
+	if err != nil {
+		return nil, fmt.Errorf("newResource: %w", err)
+	}
+	return res, nil
+}
+
+func newExporter(ctx context.Context) (sdkmetric.Exporter, error) {
+	protocol := os.Getenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+	if protocol == "" {
+		protocol = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
+	}
+	var (
+		exporter sdkmetric.Exporter
+		err      error
+	)
+	switch protocol {
+	case "", "http/protobuf":
+		exporter, err = otlpmetrichttp.New(ctx, otlpmetrichttp.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector))
+	case "grpc":
+		exporter, err = otlpmetricgrpc.New(ctx, otlpmetricgrpc.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector))
+	default:
+		return nil, fmt.Errorf("unsupported OTLP metrics protocol %q", protocol)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("newExporter: %w", err)
+	}
+	return exporter, nil
+}
+
+func exportInterval() time.Duration {
+	if ms, err := strconv.Atoi(os.Getenv("OTEL_METRIC_EXPORT_INTERVAL")); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return time.Minute
+}
+
+// Produce implements sdkmetric.Producer. Every collection reads the kernel
+// once, and all of its points share that collection's timestamp.
+func (r *Runner) Produce(ctx context.Context) ([]metricdata.ScopeMetrics, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var result []metricdata.ScopeMetrics
+	if panics(func() { result = r.produce(ctx) }) {
+		r.log.WithField("component", "collector").Error("Observation panicked; observer stopped, shaping unaffected")
+		r.fail(ctx, "collector")
+		return nil, nil
+	}
+	return result, nil
+}
+
+func panics(fn func()) bool {
+	panicked := true
+	func() {
+		defer func() { _ = recover() }()
+		fn()
+		panicked = false
+	}()
+	return panicked
 }
 
 func (r *Runner) Stop() {
@@ -107,163 +226,58 @@ func (r *Runner) Stop() {
 	}
 	r.cancel()
 	<-r.done
-	r.exporter.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = r.provider.Shutdown(ctx)
+	r.mu.Lock()
+	if r.current != nil {
+		r.current.Close()
+		r.current = nil
+	}
+	r.mu.Unlock()
 	_ = r.docker.Close()
-	if r.metrics != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = r.metrics.Shutdown(ctx)
-	}
-	r.health.Enabled.Set(0)
-	r.health.Running.Set(0)
 }
 
-func (r *Runner) event(name, cid string, data any, point Point) Event {
-	e := Event{
-		SchemaVersion:   "eth.telemetry/0.3",
-		EventName:       name,
-		NodeID:          "infra/" + r.cfg.HostID,
-		ServiceName:     wireBrakebearObserver,
-		ProcessID:       r.process,
-		EventSeq:        r.seq,
-		ContextID:       cid,
-		TimestampUnixNS: point.UnixNS,
-		Mode:            "production",
-		Data:            data,
+func (r *Runner) produce(ctx context.Context) []metricdata.ScopeMetrics {
+	now := time.Now()
+	r.trackSchedule(ctx, now)
+	if r.failed || r.current == nil {
+		return nil
 	}
-	r.seq++
-	return e
+	b := &batch{time: now, metrics: map[string]*metricdata.Metrics{}}
+	if r.collect(ctx, r.current, b) {
+		r.fail(ctx, "namespace reader")
+		return nil
+	}
+	r.identity(r.current, b)
+	return []metricdata.ScopeMetrics{{Scope: scope(), Metrics: b.list()}}
 }
 
-//nolint:gocognit,gocyclo,cyclop,funlen // Keep the bounded wire/lifecycle transition and its failure paths together.
-func (r *Runner) run(ctx context.Context) {
+func (r *Runner) discoverLoop(ctx context.Context) {
 	defer close(r.done)
-	var current *snapshot
-	var contextEvent Event
-	var window *windowBuffer
-	var nextDiscovery, lastDiscovery int64
-	retryDelay := WindowNS
-	previousID := ""
-	defer func() {
-		if current != nil {
-			if window != nil {
-				r.flush(window, current, contextEvent, r.clock.Mono(), r.clock.Point())
-			}
-			current.Close()
+	backoff := time.Second
+	for {
+		last := time.Now()
+		wait := reconcileInterval
+		if err := r.refresh(ctx); err != nil {
+			wait = backoff
+			backoff = min(backoff*2, reconcileInterval)
 		}
-	}()
-	for ctx.Err() == nil {
-		now := r.clock.Mono()
-		if now >= nextDiscovery {
-			discoverCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			discoverFn := r.discoverSnapshot
-			if discoverFn == nil {
-				discoverFn = func(c context.Context) (*snapshot, error) { return discover(c, r.cfg, r.clock, r.process, r.docker) }
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			if wait == reconcileInterval {
+				backoff = time.Second
 			}
-			s, err := discoverFn(discoverCtx)
-			cancel()
-			lastDiscovery = r.clock.Mono()
-			if err != nil {
-				r.health.Reconcile.WithLabelValues("error").Inc()
-				// Failed inventory refresh cannot establish continued service ownership.
-				if current != nil {
-					for _, nr := range current.readers {
-						nr.invalid = true
-					}
-				}
-				r.warnings.warn(r.log, "Observation discovery unavailable", err)
-				nextDiscovery = lastDiscovery + retryDelay
-				retryDelay = min(retryDelay*2, 30*WindowNS)
-			} else {
-				unchanged := reconcileSnapshot(current, s)
-				if unchanged {
-					s.Close()
-				} else {
-					if current != nil {
-						if window != nil {
-							r.flush(window, current, contextEvent, now, r.clock.Point())
-							window = nil
-						}
-						current.Close()
-					}
-					if previousID != "" {
-						s.data.PreviousContextID = previousID
-						for i := range s.data.Sources {
-							s.data.Sources[i].ContinuityReason = "read_gap_uncertain"
-						}
-					}
-					cid := uuidString()
-					contextEvent = r.event(ContextEvent, cid, s.data, s.data.ObservedAt)
-					// Export pressure must not stop discovery or kernel sampling. Samples
-					// retain this context and reannounce it when the exporter recovers.
-					r.exporter.Enqueue(contextEvent, contextEvent)
-					previousID, current = cid, s
-					if r.cfg.ContextOutput != "" {
-						raw, e := json.MarshalIndent(contextEvent, "", "  ")
-						if e == nil {
-							e = os.WriteFile(r.cfg.ContextOutput, append(raw, '\n'), 0o600)
-						}
-						if e != nil {
-							r.warnings.warn(r.log, "Observation diagnostic context could not be written", e)
-						}
-					}
-				}
-				nextDiscovery = lastDiscovery + 30*WindowNS
-				r.health.Active.Set(float64(len(current.data.Sources)))
-				r.health.Excluded.Set(float64(current.data.Coverage.ExcludedSources))
-				if current.data.Coverage.ExcludedSources > 0 {
-					r.warnings.warn(r.log, "Observation selection truncated; narrow configured interfaces/services",
-						fmt.Errorf("%d excluded sources", current.data.Coverage.ExcludedSources))
-				}
-				r.health.LastReconcile.Set(float64(time.Now().Unix()))
-				result := "ok"
-				if current.data.Coverage.NamespaceDiscovery != wireComplete {
-					result = wirePartial
-				}
-				r.health.Reconcile.WithLabelValues(result).Inc()
-			}
-		}
-		if current == nil {
-			if !sleep(ctx, time.Duration(nextDiscovery-r.clock.Mono())) {
+		case <-r.invalidate:
+			timer.Stop()
+			if !sleep(ctx, backoff-time.Since(last)) {
 				return
 			}
-			continue
-		}
-		// Tick alignment is monotonic process origin, not ticker-creation time.
-		next := (r.clock.Mono()/TickNS + 1) * TickNS
-		if !sleep(ctx, time.Duration(next-r.clock.Mono())) {
-			return
-		}
-		start := r.clock.Point()
-		w := parseNS(start.MonoNS) / WindowNS
-		if window != nil && window.seq != w {
-			r.flush(window, current, contextEvent, window.seq*WindowNS+WindowNS, start)
-			if w > window.seq+1 {
-				r.health.Missed.WithLabelValues(wireSamplerLate).Add(float64((w - window.seq - 1) * 10 * int64(len(current.data.Sources))))
-			}
-			window = nil
-		}
-		if window == nil {
-			window = &windowBuffer{seq: w, start: start, observations: []Observation{}}
-		}
-		reads, changed := r.poll(ctx, current)
-		for _, o := range reads {
-			// Workers that missed the requested tick do not create catch-up reads.
-			if parseNS(o.ReadStartMonoNS)/WindowNS != window.seq {
-				continue
-			}
-			window.observations = append(window.observations, o)
-		}
-		if changed {
-			r.warnings.warn(r.log, "Observation sources invalidated; rediscovery is rate-limited", nil)
-			r.health.Breaks.WithLabelValues(wireOther).Inc()
-			// Coalesce repeated notifications and exponentially back off churn.
-			if nextDiscovery == lastDiscovery+30*WindowNS {
-				nextDiscovery = max(r.clock.Mono(), lastDiscovery+retryDelay)
-				retryDelay = min(retryDelay*2, 30*WindowNS)
-			}
-		} else if r.clock.Mono()-lastDiscovery >= 30*WindowNS {
-			retryDelay = WindowNS
+			backoff = min(backoff*2, reconcileInterval)
 		}
 	}
 }
@@ -282,239 +296,234 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-type namespaceResult struct {
-	observations []Observation
-	changed      bool
+func (r *Runner) refresh(ctx context.Context) error {
+	discoverCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	fresh, err := r.discoverSnapshot(discoverCtx)
+	cancel()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failed {
+		if fresh != nil {
+			fresh.Close()
+		}
+		return nil
+	}
+	if err != nil {
+		r.health.reconciliations.Add(ctx, 1, resultAttr("error"))
+		if r.current != nil {
+			for _, nr := range r.current.readers {
+				r.invalidateReader(ctx, nr, "discovery_error")
+			}
+		}
+		r.warnings.warn(r.log, "Observation discovery unavailable", err)
+		return err
+	}
+	result := "ok"
+	if fresh.partial() {
+		result = statusPartial
+	}
+	r.health.reconciliations.Add(ctx, 1, resultAttr(result))
+	if fresh.excluded > 0 {
+		r.warnings.warn(r.log, "Observation selection truncated; narrow configured interfaces/services",
+			fmt.Errorf("%d excluded sources", fresh.excluded))
+	}
+	if r.current != nil {
+		continuous := continuousReaders(r.current, fresh)
+		if unchanged(r.current, fresh, continuous) {
+			fresh.Close()
+			r.current.infoDue = true
+			for _, nr := range r.current.readers {
+				for _, src := range nr.sources {
+					src.configDue = true
+				}
+			}
+			return nil
+		}
+		inheritStartTimes(r.current, fresh, continuous)
+		r.current.Close()
+	}
+	r.current = fresh
+	return nil
 }
 
-//nolint:gocognit,gocyclo,cyclop,funlen // Keep the bounded wire/lifecycle transition and its failure paths together.
-func (r *Runner) poll(ctx context.Context, s *snapshot) ([]Observation, bool) {
-	requestedTick := r.clock.Mono() / TickNS
-	results := make(chan namespaceResult, len(s.readers))
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for _, reader := range s.readers {
-		wg.Add(1)
-		go func(nr *namespaceReader) {
-			defer wg.Done()
-			defer r.recoverWorker("namespace reader")
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-sem }()
-			if r.clock.Mono()/TickNS != requestedTick {
-				return
-			}
-			start := r.clock.Mono()
-			changed, monitorErr := nr.reader.Changed()
-			changed = changed || nr.invalid
-			var objects []kernelObject
-			var err error
-			if !changed && monitorErr == nil {
-				objects, err = nr.reader.Read(time.Now().Add(100 * time.Millisecond))
-			}
-			after, afterErr := nr.reader.Changed()
-			changed = changed || after || monitorErr != nil || afterErr != nil
-			end := r.clock.Mono()
-			result := namespaceResult{observations: []Observation{}, changed: changed}
-			status := "ok"
-			if err != nil {
-				status = wireReadError
-				if errors.Is(err, nl.ErrDumpInterrupted) {
-					status = "partial_dump"
-				}
-				if errors.Is(err, unix.EAGAIN) {
-					status = "timeout"
-				}
-				nr.readFailures++
-				// A single delayed/interrupted dump is not a topology change.
-				// Reopen after persistent failures, at the bounded discovery cadence.
-				if nr.readFailures >= 3 {
-					result.changed = true
-				}
-			} else {
-				nr.readFailures = 0
-			}
-			if changed {
-				status = wireSourceUnavailable
-			}
-			byKey := map[string]kernelObject{}
-			for _, object := range objects {
-				byKey[object.key] = object
-			}
-			for _, src := range s.data.Sources {
-				key, belongs := nr.sourceKeys[src.ID]
-				if !belongs {
-					continue
-				}
-				o := Observation{
-					SourceID:        src.ID,
-					PollSeq:         start / TickNS,
-					ReadStartMonoNS: ns(start),
-					ReadEndMonoNS:   ns(end),
-					Status:          status,
-					Values:          []Value{},
-				}
-				current, exists := byKey[key]
-				old := nr.objects[key]
-				if status == "ok" &&
-					(!exists || current.options != old.options || current.tcKind != old.tcKind ||
-						current.name != old.name || !reflect.DeepEqual(sourceMetrics(current), src.Metrics)) {
-					o.Status = wireSourceUnavailable
-					result.changed = true
-				}
-				if o.Status == "ok" {
-					for _, m := range src.Metrics {
-						if m.Kind == wireCounter && m.Availability == wireAvailable &&
-							current.values[m.Name].value < old.values[m.Name].value {
-							o.Status = wireSourceUnavailable
-							result.changed = true
-							r.health.Breaks.WithLabelValues("decreased").Inc()
-							break
-						}
-					}
-				}
-				for _, m := range src.Metrics {
-					switch {
-					case m.Availability == wireNotExposed:
-						o.Values = append(o.Values, missing(wireNotExposed))
-					case o.Status == "ok":
-						o.Values = append(o.Values, decimal(current.values[m.Name].value))
-					default:
-						reason := wireReadError
-						if o.Status == wireSourceUnavailable {
-							reason = wireSourceUnavailable
-						}
-						o.Values = append(o.Values, missing(reason))
-					}
-				}
-				if o.Status == "ok" {
-					nr.objects[key] = current
-				}
-				r.health.Poll.WithLabelValues(src.Kind, o.Status).Inc()
-				result.observations = append(result.observations, o)
-			}
-			if result.changed {
-				nr.invalid = true
-			}
-			results <- result
-		}(reader)
-	}
-	wg.Wait()
-	close(results)
-	all := []Observation{}
-	changed := false
-	for result := range results {
-		all = append(all, result.observations...)
-		changed = changed || result.changed
-	}
-	unavailable := 0
-	for _, o := range all {
-		if o.Status != "ok" {
-			unavailable++
+func (s *snapshot) partial() bool {
+	for _, p := range s.info {
+		if p.name == metricObserverInfo {
+			v, _ := p.attrs.Value("brakebear.discovery.namespaces")
+			return v.AsString() != statusComplete
 		}
 	}
-	r.health.Unavailable.Set(float64(unavailable))
-	sort.Slice(all, func(i, j int) bool { return all[i].SourceID < all[j].SourceID })
-	return all, changed
+	return true
 }
 
-type windowBuffer struct {
-	seq          int64
-	start        Point
-	observations []Observation
-}
-
-//nolint:gocognit,gocyclo,cyclop,funlen // Keep the bounded wire/lifecycle transition and its failure paths together.
-func (r *Runner) flush(w *windowBuffer, s *snapshot, contextEvent Event, activeUntil int64, end Point) {
-	if len(s.data.Sources) == 0 {
+func (r *Runner) invalidateReader(ctx context.Context, nr *namespaceReader, reason string) {
+	if nr.invalid {
 		return
 	}
-	base := SamplesData{
-		ContractVersion:   ContractVersion,
-		WindowSeq:         w.seq,
-		WindowStartMonoNS: ns(w.seq * WindowNS),
-		WindowEndMonoNS:   ns((w.seq + 1) * WindowNS),
-		StartAnchor:       w.start,
-		Anchor:            end,
-		ClockContinuity:   continuity(w.start, end),
-		Observations:      []Observation{},
+	nr.invalid = true
+	r.health.invalidations.Add(ctx, 1, metric.WithAttributes(attribute.String("brakebear.invalidation.reason", reason)))
+	select {
+	case r.invalidate <- struct{}{}:
+	default:
 	}
-	from := max(s.activeFrom, w.seq*WindowNS)
-	until := min(activeUntil, (w.seq+1)*WindowNS)
-	// Eligible scheduled tick instants are in the context/window half-open interval.
-	expected := max(int64(0), (until+TickNS-1)/TickNS-(from+TickNS-1)/TickNS)
-	expected = min(expected, 10)
-	for _, src := range s.data.Sources {
-		items := []Observation{}
-		good := true
-		contextChanged := false
-		for _, o := range w.observations {
-			if o.SourceID == src.ID {
-				items = append(items, o)
-				if o.Status == wireSourceUnavailable {
-					contextChanged = true
-				}
-				if o.Status != "ok" {
-					good = false
-				}
-			}
+}
+
+func resultAttr(result string) metric.AddOption {
+	return metric.WithAttributes(attribute.String("brakebear.reconciliation.result", result))
+}
+
+func componentAttr(component string) metric.AddOption {
+	return metric.WithAttributes(attribute.String("brakebear.observer.component", component))
+}
+
+func (r *Runner) trackSchedule(ctx context.Context, now time.Time) {
+	if !r.last.IsZero() {
+		elapsed := now.Sub(r.last)
+		if missed := int64((elapsed+r.interval/2)/r.interval) - 1; missed > 0 {
+			r.health.skipped.Add(ctx, missed)
 		}
-		attempted := int64(len(items))
-		status, reason := wireObserved, wireNone
+		if step := now.UnixNano() - r.last.UnixNano() - elapsed.Nanoseconds(); step > int64(time.Millisecond) || step < -int64(time.Millisecond) {
+			r.health.clockSteps.Add(ctx, 1)
+		}
+	}
+	r.last = now
+}
+
+type namespaceRead struct {
+	objects  map[string]kernelObject
+	err      error
+	reason   string
+	panicked bool
+}
+
+func (r *Runner) read(ctx context.Context, nr *namespaceReader) namespaceRead {
+	start := time.Now()
+	defer func() { r.health.readDuration.Record(ctx, time.Since(start).Seconds()) }()
+	var result namespaceRead
+	if panics(func() { result = readNamespace(nr, start) }) {
+		return namespaceRead{panicked: true}
+	}
+	return result
+}
+
+func readNamespace(nr *namespaceReader, start time.Time) namespaceRead {
+	var result namespaceRead
+	changed, monitorErr := nr.reader.Changed()
+	if monitorErr != nil {
+		return namespaceRead{reason: "monitor_error"}
+	}
+	if changed {
+		return namespaceRead{reason: "change"}
+	}
+	objects, err := nr.reader.Read(start.Add(readTimeout))
+	if after, afterErr := nr.reader.Changed(); after || afterErr != nil {
+		return namespaceRead{reason: "change"}
+	}
+	if err != nil {
+		return namespaceRead{err: err}
+	}
+	result.objects = map[string]kernelObject{}
+	for _, o := range objects {
+		result.objects[o.key] = o
+	}
+	for _, src := range nr.sources {
+		current, ok := result.objects[src.key]
+		previous := nr.objects[src.key]
 		switch {
-		case expected == 0:
-			status, reason = wireNotApplicable, "startup"
-		case attempted == 0:
-			status, reason = "not_observed", wireSamplerLate
-		case attempted < expected:
-			status, reason = "partially_observed", wireSamplerLate
-		case !good:
-			status, reason = "partially_observed", "read_failed"
-			if contextChanged {
-				reason = "context_changed"
-			}
+		case !ok || !sameObject(previous, current):
+			return namespaceRead{reason: "object_changed"}
+		case decreased(previous, current):
+			return namespaceRead{reason: "counter_decrease"}
 		}
-		if attempted > expected { // Never emit an impossible summary on a transition boundary.
-			r.health.Dropped.WithLabelValues(SamplesEvent, "record_invalid").Inc()
+	}
+	return result
+}
+
+func readError(err error) string {
+	switch {
+	case errors.Is(err, nl.ErrDumpInterrupted):
+		return "partial_dump"
+	case errors.Is(err, unix.EAGAIN):
+		return "timeout"
+	default:
+		return "read_error"
+	}
+}
+
+func (r *Runner) collect(ctx context.Context, s *snapshot, b *batch) bool {
+	panicked := false
+	reads := make([]namespaceRead, len(s.readers))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, nr := range s.readers {
+		if nr.invalid {
 			continue
 		}
-		result := SamplesDataSourceResultsItem{
-			SourceID:       src.ID,
-			Status:         status,
-			ExpectedPolls:  expected,
-			AttemptedPolls: attempted,
-			MissedPolls:    expected - attempted,
-			Reason:         reason,
-		}
-		base.SourceResults = append(base.SourceResults, result)
-		base.Observations = append(base.Observations, items...)
-		if expected > attempted {
-			r.health.Missed.WithLabelValues(wireSamplerLate).Add(float64(expected - attempted))
-		}
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			reads[i] = r.read(ctx, nr)
+		})
 	}
-	// Eight sources per fragment bounds the worst-case observation payload while
-	// preserving whole-source summaries. All fragments share the same anchors.
-	count := (len(base.SourceResults) + 7) / 8
-	for part := range count {
-		d := base
-		d.FragmentIndex = int64(part)
-		d.FragmentCount = int64(count)
-		d.SourceResults = base.SourceResults[part*8 : min((part+1)*8, len(base.SourceResults))]
-		d.Observations = []Observation{}
-		selected := map[string]bool{}
-		for _, sr := range d.SourceResults {
-			selected[sr.SourceID] = true
-		}
-		for _, o := range base.Observations {
-			if selected[o.SourceID] {
-				d.Observations = append(d.Observations, o)
+	wg.Wait()
+	for i, nr := range s.readers {
+		read := reads[i]
+		switch {
+		case nr.invalid:
+		case read.panicked:
+			panicked = true
+		case read.reason != "":
+			r.invalidateReader(ctx, nr, read.reason)
+		case read.err != nil:
+			r.health.readFailures.Add(ctx, 1, metric.WithAttributes(attribute.String("error.type", readError(read.err))))
+			nr.readFailures++
+			if nr.readFailures >= 3 {
+				r.invalidateReader(ctx, nr, "read_failures")
+			}
+		default:
+			nr.readFailures = 0
+			for _, src := range nr.sources {
+				b.source(src, read.objects[src.key])
+				nr.objects[src.key] = read.objects[src.key]
 			}
 		}
-		r.exporter.Enqueue(r.event(SamplesEvent, contextEvent.ContextID, d, end), contextEvent)
 	}
+	return panicked
+}
+
+func (r *Runner) identity(s *snapshot, b *batch) {
+	b.gaugeInt("brakebear.observer.sources", "{source}", int64(s.sources), *attribute.EmptySet())
+	b.gaugeInt("brakebear.observer.excluded_sources", "{source}", int64(s.excluded), *attribute.EmptySet())
+	if !s.infoDue {
+		return
+	}
+	s.infoDue = false
+	for _, p := range s.info {
+		b.gaugeInt(p.name, "1", 1, p.attrs)
+	}
+	for _, c := range r.cfg.ProviderCaps {
+		if bps, ok := pointValue(c.BPS); ok {
+			b.gaugeInt("brakebear.provider.cap", "bit/s", bps, providerCapAttributes(c))
+		}
+	}
+}
+
+func providerCapAttributes(c ProviderCap) attribute.Set {
+	attrs := []attribute.KeyValue{
+		keyDirection.String(c.Direction),
+		attribute.String("brakebear.provider.cap.meaning", c.Meaning),
+		attribute.String("brakebear.provider.cap.scope", c.Scope),
+		attribute.String("brakebear.provider.cap.source", c.SourceRef),
+	}
+	for key, ns := range map[string]int64{
+		"brakebear.provider.cap.verified_unix_ns": c.VerifiedUnixNS, "brakebear.provider.cap.valid_from_unix_ns": c.ValidFromUnixNS,
+		"brakebear.provider.cap.valid_until_unix_ns": c.ValidUntilUnixNS,
+	} {
+		if ns != 0 {
+			attrs = append(attrs, attribute.Int64(key, ns))
+		}
+	}
+	return attribute.NewSet(attrs...)
 }
 
 // LogStart surfaces integration errors without terminating or changing the shaper.
