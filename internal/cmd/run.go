@@ -22,6 +22,8 @@ var runCmd = &cobra.Command{ //nolint:gochecknoglobals
 	Short: "Run BrakeBear daemon",
 	Long:  `Start BrakeBear daemon to monitor Docker containers and apply network limits.`,
 	RunE:  runBrakeBear,
+
+	SilenceUsage: true,
 }
 
 func init() { //nolint:gochecknoinits
@@ -29,7 +31,7 @@ func init() { //nolint:gochecknoinits
 }
 
 // runBrakeBear is the main daemon logic
-func runBrakeBear(cmd *cobra.Command, args []string) error {
+func runBrakeBear(cmd *cobra.Command, args []string) (retErr error) {
 	logrus.Info("Starting BrakeBear daemon")
 
 	// Determine config file path
@@ -88,22 +90,25 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	uplinkDone := make(chan error, 1)
 	if cfg.Uplink.Enabled {
 		controller, err := uplink.New(cfg.Uplink, logrus.StandardLogger())
 		if err != nil {
 			return fmt.Errorf("uplink config: %w", err)
 		}
+		uplinkDone := make(chan error, 1)
 		go func() {
 			uplinkDone <- controller.Run(ctx, devices)
 			cancel()
 		}()
+		defer func() {
+			cancel()
+			if err := <-uplinkDone; err != nil && retErr == nil {
+				retErr = fmt.Errorf("uplink shaping: %w", err)
+			}
+		}()
 	}
 	if len(cfg.DockerContainers) == 0 {
 		<-ctx.Done()
-		if cfg.Uplink.Enabled {
-			return <-uplinkDone
-		}
 		return nil
 	}
 
@@ -129,12 +134,6 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 		logrus.WithError(err).Error("Error during service shutdown")
 		return fmt.Errorf("failed to stop BrakeBear service: %w", err)
 	}
-	if cfg.Uplink.Enabled {
-		if err := <-uplinkDone; err != nil {
-			return fmt.Errorf("uplink shaping: %w", err)
-		}
-	}
-
 	logrus.Info("BrakeBear daemon stopped gracefully")
 	return nil
 }

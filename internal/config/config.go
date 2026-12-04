@@ -174,6 +174,9 @@ func (c *Config) Validate() error {
 		return errors.New("observing uplink shaping needs observation.host_namespace (for example /proc/1/ns/net)")
 	}
 	for _, cl := range c.Uplink.Clients {
+		if !c.Uplink.Enabled {
+			break
+		}
 		for _, dc := range c.DockerContainers {
 			if dc.Name == cl.Name {
 				return fmt.Errorf("container %s is listed in both docker_containers and uplink.clients", cl.Name)

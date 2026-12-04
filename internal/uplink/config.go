@@ -3,13 +3,14 @@ package uplink
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ethpandaops/brakebear/internal/types"
 )
 
 const (
-	maxClients               = 15
+	maxClients               = 8
 	defaultReconcileInterval = 10 * time.Second
 )
 
@@ -40,14 +41,13 @@ func (c *Config) Validate() error {
 	if c.Network == "" {
 		return errors.New("uplink.network is required")
 	}
-	if _, err := types.ParseRate(c.DownloadRate); err != nil {
-		return fmt.Errorf("uplink.download_rate: %w", err)
-	}
-	if _, err := types.ParseRate(c.UploadRate); err != nil {
-		return fmt.Errorf("uplink.upload_rate: %w", err)
-	}
 	if len(c.Clients) == 0 || len(c.Clients) > maxClients {
 		return fmt.Errorf("uplink.clients must list 1 to %d containers", maxClients)
+	}
+	for name, rate := range map[string]string{"uplink.download_rate": c.DownloadRate, "uplink.upload_rate": c.UploadRate} {
+		if err := validRate(rate, len(c.Clients)); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	seen := map[string]bool{}
 	for _, cl := range c.Clients {
@@ -61,6 +61,20 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.reconcileInterval(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validRate(s string, clients int) error {
+	if strings.Contains(s, ".") {
+		return fmt.Errorf("%q: use a whole number in a smaller unit", s)
+	}
+	r, err := types.ParseRate(s)
+	if err != nil {
+		return err
+	}
+	if r.ToBytes()*8/uint64(clients) < 8000 {
+		return fmt.Errorf("%q leaves each of %d clients under 8kbit", s, clients)
 	}
 	return nil
 }

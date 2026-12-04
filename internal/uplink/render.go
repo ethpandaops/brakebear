@@ -39,31 +39,38 @@ func clientLeaf(i int) string {
 	return fmt.Sprintf("%x:", 0xb1+i)
 }
 
-func tcRate(r *types.Rate) string {
-	unit := map[string]string{"bps": "bit", "kbps": "kbit", "mbps": "mbit", "gbps": "gbit"}[r.Unit]
-	return fmt.Sprintf("%d%s", r.Value, unit)
+func tcRate(bits uint64) string {
+	return fmt.Sprintf("%dbit", bits)
 }
 
-// htbBurst lets a class send a few full GSO/TSO packets back to back, or one
-// millisecond at its rate when that is larger. The tc default is one MTU, so
+func expectedClasses(clients int) []string {
+	out := []string{parentClass, otherClass}
+	for i := range clients {
+		out = append(out, clientClass(i))
+	}
+	return out
+}
+
+// htbBurst lets a class send two full 64 KiB GSO/TSO packets back to back, or
+// one millisecond at its rate when that is larger. tc's default is one MTU, so
 // every offloaded packet would otherwise exceed the bucket.
-func htbBurst(r *types.Rate) string {
+func htbBurst(bits uint64) string {
 	const gsoPackets = 2 * 65536
-	return strconv.FormatUint(max(gsoPackets, r.ToBytes()/1000), 10)
+	return strconv.FormatUint(max(gsoPackets, bits/8/1000), 10)
 }
 
 func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
-	share := *limit
-	share.Value = max(limit.Value/uint64(clients), 1)
+	total := limit.ToBytes() * 8
+	share := total / uint64(clients)
 	cmds := [][]string{
 		{"tc", "qdisc", "replace", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
-		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(limit), "ceil", tcRate(limit), "burst", htbBurst(limit), "cburst", htbBurst(limit)},
+		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(total), "ceil", tcRate(total), "burst", htbBurst(total), "cburst", htbBurst(total)},
 		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "burst", otherBurst, "cburst", otherBurst, "quantum", "60000"},
 		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
 	}
 	for i := range clients {
 		cmds = append(cmds,
-			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(&share), "ceil", tcRate(limit), "burst", htbBurst(&share), "cburst", htbBurst(limit)},
+			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(share), "ceil", tcRate(total), "burst", htbBurst(share), "cburst", htbBurst(total)},
 			[]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i), "fq_codel"},
 			[]string{"tc", "filter", "add", "dev", dev, "parent", rootHandle, "protocol", "all", "prio", "10",
 				"handle", fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i)},
@@ -72,7 +79,7 @@ func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
 	return cmds
 }
 
-func markRules(uplink string, addrs []clientAddrs, ipv6 bool) [][]string {
+func markRules(devs Devices, addrs []clientAddrs, ipv6 bool) [][]string {
 	var rules [][]string
 	for i, a := range addrs {
 		ip, prefix := a.IPv4, "/32"
@@ -84,8 +91,8 @@ func markRules(uplink string, addrs []clientAddrs, ipv6 bool) [][]string {
 		}
 		mark := fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask)
 		rules = append(rules,
-			[]string{"-o", uplink, "-s", ip + prefix, "-j", "MARK", "--set-xmark", mark},
-			[]string{"-i", uplink, "-d", ip + prefix, "-j", "MARK", "--set-xmark", mark},
+			[]string{"-s", ip + prefix, "-i", devs.Bridge, "-o", devs.Uplink, "-j", "MARK", "--set-xmark", mark},
+			[]string{"-d", ip + prefix, "-i", devs.Uplink, "-o", devs.Bridge, "-j", "MARK", "--set-xmark", mark},
 		)
 	}
 	return rules

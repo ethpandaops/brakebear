@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/network"
@@ -20,9 +21,10 @@ import (
 )
 
 const (
-	commandTimeout = 10 * time.Second
-	retryDelay     = 2 * time.Second
-	debounce       = 200 * time.Millisecond
+	commandTimeout   = 10 * time.Second
+	reconcileTimeout = 30 * time.Second
+	retryDelay       = 2 * time.Second
+	debounce         = 200 * time.Millisecond
 )
 
 // Controller keeps the shared uplink trees and the client mark chains in
@@ -34,8 +36,7 @@ type Controller struct {
 	upload    *types.Rate
 	download  *types.Rate
 	interval  time.Duration
-	uplink    string
-	bridge    string
+	devs      Devices
 	rules     map[bool]string
 	installed map[string]bool
 	tables    map[bool]string
@@ -59,10 +60,12 @@ func New(cfg Config, log logrus.FieldLogger) (*Controller, error) {
 	}, nil
 }
 
-// Devices are the host interfaces the uplink trees live on.
+// Devices are the host interfaces the uplink trees live on, and the name of
+// the Docker network whose bridge carries the clients' downloads.
 type Devices struct {
-	Uplink string
-	Bridge string
+	Uplink  string
+	Bridge  string
+	Network string
 }
 
 // ResolveDevices finds the uplink interface and the bridge of the configured
@@ -73,20 +76,43 @@ func ResolveDevices(ctx context.Context, cfg Config) (Devices, error) {
 		return Devices{}, fmt.Errorf("docker client: %w", err)
 	}
 	defer cli.Close()
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
+	return resolveDevices(ctx, cli, cfg)
+}
+
+func resolveDevices(ctx context.Context, cli *client.Client, cfg Config) (Devices, error) {
 	devs := Devices{Uplink: cfg.Interface}
 	if devs.Uplink == "" {
+		var err error
 		if devs.Uplink, err = defaultRouteInterface(ctx); err != nil {
 			return Devices{}, err
 		}
 	}
-	if devs.Bridge, err = bridgeName(ctx, cli, cfg.Network); err != nil {
-		return Devices{}, err
+	nw, err := cli.NetworkInspect(ctx, cfg.Network, network.InspectOptions{})
+	if err != nil {
+		return Devices{}, fmt.Errorf("inspect network %s: %w", cfg.Network, err)
+	}
+	if nw.Driver != "bridge" {
+		return Devices{}, fmt.Errorf("network %s uses driver %q; uplink shaping needs a bridge network", cfg.Network, nw.Driver)
+	}
+	devs.Network = nw.Name
+	devs.Bridge = nw.Options["com.docker.network.bridge.name"]
+	if devs.Bridge == "" {
+		if len(nw.ID) < 12 {
+			return Devices{}, fmt.Errorf("network %s has no bridge device", cfg.Network)
+		}
+		devs.Bridge = "br-" + nw.ID[:12]
+	}
+	if devs.Bridge == devs.Uplink {
+		return Devices{}, fmt.Errorf("uplink %s is the network's own bridge", devs.Uplink)
 	}
 	return devs, nil
 }
 
 // Run blocks until ctx is cancelled. It returns an error when shaping can no
-// longer be kept in place, including when the network's bridge changes.
+// longer be kept in place, including when the uplink or the network's bridge
+// changes, so that a restart rebuilds everything from scratch.
 func (c *Controller) Run(ctx context.Context, devs Devices) error {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
@@ -95,7 +121,7 @@ func (c *Controller) Run(ctx context.Context, devs Devices) error {
 	c.cli = cli
 	defer cli.Close()
 
-	c.uplink, c.bridge = devs.Uplink, devs.Bridge
+	c.devs = devs
 	c.tables = detectTables(ctx)
 	defer c.cleanup()
 
@@ -103,7 +129,7 @@ func (c *Controller) Run(ctx context.Context, devs Devices) error {
 		return fmt.Errorf("initial uplink setup: %w", err)
 	}
 	c.log.WithFields(logrus.Fields{
-		"uplink": c.uplink, "bridge": c.bridge, "iptables": c.tables[false], "upload": c.cfg.UploadRate, "download": c.cfg.DownloadRate,
+		"uplink": devs.Uplink, "bridge": devs.Bridge, "iptables": c.tables[false], "upload": c.cfg.UploadRate, "download": c.cfg.DownloadRate,
 	}).Info("Uplink shaping active")
 
 	changes := make(chan struct{}, 1)
@@ -156,20 +182,25 @@ func (c *Controller) watchEvents(ctx context.Context, changes chan<- struct{}) {
 }
 
 func (c *Controller) reconcile(ctx context.Context) error {
-	bridge, err := bridgeName(ctx, c.cli, c.cfg.Network)
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
+	devs, err := resolveDevices(ctx, c.cli, c.cfg)
 	if err != nil {
 		return err
 	}
-	if bridge != c.bridge {
-		return fmt.Errorf("network %s moved from bridge %s to %s", c.cfg.Network, c.bridge, bridge)
+	if devs != c.devs {
+		return fmt.Errorf("devices moved from %+v to %+v", c.devs, devs)
 	}
-	if err := c.ensureTree(ctx, c.uplink, c.upload); err != nil {
+	if err := c.ensureTree(ctx, devs.Uplink, c.upload); err != nil {
 		return err
 	}
-	if err := c.ensureTree(ctx, c.bridge, c.download); err != nil {
+	if err := c.ensureTree(ctx, devs.Bridge, c.download); err != nil {
 		return err
 	}
-	addrs := c.clientAddrs(ctx)
+	addrs, err := c.clientAddrs(ctx)
+	if err != nil {
+		return err
+	}
 	for _, ipv6 := range []bool{false, true} {
 		if err := c.ensureMarks(ctx, addrs, ipv6); err != nil {
 			return err
@@ -178,47 +209,42 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	return nil
 }
 
-func bridgeName(ctx context.Context, cli *client.Client, name string) (string, error) {
-	nw, err := cli.NetworkInspect(ctx, name, network.InspectOptions{})
-	if err != nil {
-		return "", fmt.Errorf("inspect network %s: %w", name, err)
-	}
-	if bridge := nw.Options["com.docker.network.bridge.name"]; bridge != "" {
-		return bridge, nil
-	}
-	if len(nw.ID) < 12 {
-		return "", fmt.Errorf("network %s has no bridge device", name)
-	}
-	return "br-" + nw.ID[:12], nil
-}
-
-func (c *Controller) clientAddrs(ctx context.Context) []clientAddrs {
+func (c *Controller) clientAddrs(ctx context.Context) ([]clientAddrs, error) {
 	out := make([]clientAddrs, len(c.cfg.Clients))
 	for i, cl := range c.cfg.Clients {
 		info, err := c.cli.ContainerInspect(ctx, cl.Name)
-		if err != nil || info.State == nil || !info.State.Running || info.NetworkSettings == nil {
+		if cerrdefs.IsNotFound(err) {
 			continue
 		}
-		if ep := info.NetworkSettings.Networks[c.cfg.Network]; ep != nil {
+		if err != nil {
+			return nil, fmt.Errorf("inspect client %s: %w", cl.Name, err)
+		}
+		if info.State == nil || !info.State.Running || info.NetworkSettings == nil {
+			continue
+		}
+		if ep := info.NetworkSettings.Networks[c.devs.Network]; ep != nil {
 			out[i] = clientAddrs{IPv4: ep.IPAddress, IPv6: ep.GlobalIPv6Address}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Rate) error {
-	out, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
+	root, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
 	if err != nil {
 		return fmt.Errorf("read root qdisc on %s: %w", dev, err)
 	}
-	if strings.Contains(out, "htb "+rootHandle+" root") {
-		if c.installed[dev] {
+	switch {
+	case strings.Contains(root, "htb "+rootHandle+" root"):
+		if c.installed[dev] && c.treeIntact(ctx, dev) {
 			return nil
 		}
-		c.log.WithField("device", dev).Warn("Replacing uplink tree left by an earlier run")
+		c.log.WithField("device", dev).Warn("Replacing an incomplete or leftover uplink tree")
 		c.removeTree(ctx, dev)
+	case !isDefaultRoot(root):
+		return fmt.Errorf("refusing to replace root qdisc on %s that brakebear did not install: %s", dev, strings.TrimSpace(root))
 	}
-	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(limit)}).Info("Installing uplink tree")
+	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(limit.ToBytes() * 8)}).Info("Installing uplink tree")
 	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients)) {
 		if _, err := run(ctx, nil, cmd...); err != nil {
 			c.removeTree(context.Background(), dev)
@@ -232,9 +258,37 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 	return nil
 }
 
+func (c *Controller) treeIntact(ctx context.Context, dev string) bool {
+	classes, err := run(ctx, nil, "tc", "class", "show", "dev", dev)
+	if err != nil {
+		return false
+	}
+	filters, err := run(ctx, nil, "tc", "filter", "show", "dev", dev, "parent", rootHandle)
+	if err != nil {
+		return false
+	}
+	for _, want := range expectedClasses(len(c.cfg.Clients)) {
+		if !strings.Contains(classes, "class htb "+want+" ") {
+			return false
+		}
+	}
+	for i := range c.cfg.Clients {
+		if !strings.Contains(filters, fmt.Sprintf("0x%x/0x%x classid %s", clientMark(i), markMask, clientClass(i))) {
+			return false
+		}
+	}
+	return true
+}
+
+// A root qdisc with handle 0: is the kernel's default, never one an operator configured.
+func isDefaultRoot(show string) bool {
+	fields := strings.Fields(show)
+	return len(fields) >= 4 && fields[0] == "qdisc" && fields[2] == "0:" && fields[3] == "root"
+}
+
 func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 bool) error {
 	bin := c.tables[ipv6]
-	rules := markRules(c.uplink, addrs, ipv6)
+	rules := markRules(c.devs, addrs, ipv6)
 	input := restoreInput(rules)
 	changed := c.rules[ipv6] != input
 	if changed || !c.rulesPresent(ctx, bin, rules) {
@@ -245,20 +299,36 @@ func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 
 			return fmt.Errorf("%s-restore: %w", bin, err)
 		}
 	}
-	if _, err := run(ctx, nil, bin, "-t", "mangle", "-C", "FORWARD", "-j", chainName); err != nil {
+	jumps, err := c.jumpCount(ctx, bin)
+	if err != nil {
+		return err
+	}
+	if jumps == 0 {
 		if _, err := run(ctx, nil, bin, "-t", "mangle", "-I", "FORWARD", "1", "-j", chainName); err != nil {
 			return fmt.Errorf("%s jump: %w", bin, err)
 		}
 	}
-	if c.rules[ipv6] != input {
+	if changed {
 		c.rules[ipv6] = input
 		c.log.WithFields(logrus.Fields{"family": bin, "addresses": addrs}).Info("Client marks updated")
 	}
 	return nil
 }
 
+func (c *Controller) jumpCount(ctx context.Context, bin string) (int, error) {
+	out, err := run(ctx, nil, bin, "-t", "mangle", "-S", "FORWARD")
+	if err != nil {
+		return 0, fmt.Errorf("%s list FORWARD: %w", bin, err)
+	}
+	return strings.Count(out, "-A FORWARD -j "+chainName+"\n"), nil
+}
+
 func (c *Controller) rulesPresent(ctx context.Context, bin string, rules [][]string) bool {
-	if _, err := run(ctx, nil, bin, "-t", "mangle", "-S", chainName); err != nil {
+	out, err := run(ctx, nil, bin, "-t", "mangle", "-S", chainName)
+	if err != nil {
+		return false
+	}
+	if strings.Count(out, "-A "+chainName+" ") != len(rules) {
 		return false
 	}
 	for _, r := range rules {
@@ -275,24 +345,41 @@ func (c *Controller) removeTree(ctx context.Context, dev string) {
 		return
 	}
 	if _, err := run(ctx, nil, "tc", "qdisc", "del", "dev", dev, "root"); err != nil {
-		c.log.WithError(err).WithField("device", dev).Warn("Removing uplink tree failed")
+		c.log.WithError(err).WithField("device", dev).Error("Removing uplink tree failed")
 	}
+	delete(c.installed, dev)
 }
 
 func (c *Controller) cleanup() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*commandTimeout)
 	defer cancel()
-	for _, dev := range []string{c.uplink, c.bridge} {
+	for _, dev := range []string{c.devs.Uplink, c.devs.Bridge} {
 		if dev != "" {
 			c.removeTree(ctx, dev)
 		}
 	}
+	clean := true
 	for _, bin := range c.tables {
-		_, _ = run(ctx, nil, bin, "-t", "mangle", "-D", "FORWARD", "-j", chainName)
-		_, _ = run(ctx, nil, bin, "-t", "mangle", "-F", chainName)
-		_, _ = run(ctx, nil, bin, "-t", "mangle", "-X", chainName)
+		for jumps, err := c.jumpCount(ctx, bin); err == nil && jumps > 0; jumps-- {
+			if _, err := run(ctx, nil, bin, "-t", "mangle", "-D", "FORWARD", "-j", chainName); err != nil {
+				c.log.WithError(err).Error("Removing mark jump failed")
+				clean = false
+				break
+			}
+		}
+		if _, err := run(ctx, nil, bin, "-t", "mangle", "-S", chainName); err != nil {
+			continue
+		}
+		for _, args := range [][]string{{"-F", chainName}, {"-X", chainName}} {
+			if _, err := run(ctx, nil, append([]string{bin, "-t", "mangle"}, args...)...); err != nil {
+				c.log.WithError(err).Error("Removing mark chain failed")
+				clean = false
+			}
+		}
 	}
-	c.log.Info("Uplink shaping removed")
+	if clean {
+		c.log.Info("Uplink shaping removed")
+	}
 }
 
 // detectTables picks the iptables backend Docker's own chains live in, so the
