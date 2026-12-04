@@ -58,7 +58,7 @@ func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 		"tc class add dev eth0 parent b0:1 classid b0:10 htb rate 25mbit ceil 50mbit burst 131072 cburst 131072",
 		"tc class add dev eth0 parent b0:1 classid b0:11 htb rate 25mbit ceil 50mbit burst 131072 cburst 131072",
 		"tc filter add dev eth0 parent b0: protocol all prio 10 handle 0x2000000/0xf000000 fw classid b0:11",
-		"tc class add dev eth0 parent b0: classid b0:ff htb rate 100gbit ceil 100gbit",
+		"tc class add dev eth0 parent b0: classid b0:ff htb rate 100gbit ceil 100gbit burst 131072 cburst 131072",
 	} {
 		if !strings.Contains(all, want) {
 			t.Fatalf("missing %q in\n%s", want, all)

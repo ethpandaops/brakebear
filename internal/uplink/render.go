@@ -19,6 +19,7 @@ const (
 	otherClass  = "b0:ff"
 	otherLeaf   = "af:"
 	otherRate   = "100gbit"
+	otherBurst  = "131072"
 )
 
 type clientAddrs struct {
@@ -57,7 +58,7 @@ func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
 	cmds := [][]string{
 		{"tc", "qdisc", "replace", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
 		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(limit), "ceil", tcRate(limit), "burst", htbBurst(limit), "cburst", htbBurst(limit)},
-		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "quantum", "60000"},
+		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "burst", otherBurst, "cburst", otherBurst, "quantum", "60000"},
 		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
 	}
 	for i := range clients {
