@@ -191,6 +191,11 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	if devs != c.devs {
 		return fmt.Errorf("devices moved from %+v to %+v", c.devs, devs)
 	}
+	for _, dev := range []string{devs.Uplink, devs.Bridge} {
+		if err := c.checkRoot(ctx, dev); err != nil {
+			return err
+		}
+	}
 	if err := c.ensureTree(ctx, devs.Uplink, c.upload); err != nil {
 		return err
 	}
@@ -242,7 +247,7 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 		c.log.WithField("device", dev).Warn("Replacing an incomplete or leftover uplink tree")
 		c.removeTree(ctx, dev)
 	case !isDefaultRoot(root):
-		return fmt.Errorf("refusing to replace root qdisc on %s that brakebear did not install: %s", dev, strings.TrimSpace(root))
+		return foreignRoot(dev, root)
 	}
 	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(limit.ToBytes() * 8)}).Info("Installing uplink tree")
 	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients)) {
@@ -256,6 +261,21 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 	}
 	c.installed[dev] = true
 	return nil
+}
+
+func (c *Controller) checkRoot(ctx context.Context, dev string) error {
+	root, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
+	if err != nil {
+		return fmt.Errorf("read root qdisc on %s: %w", dev, err)
+	}
+	if strings.Contains(root, "htb "+rootHandle+" root") || isDefaultRoot(root) {
+		return nil
+	}
+	return foreignRoot(dev, root)
+}
+
+func foreignRoot(dev, root string) error {
+	return fmt.Errorf("refusing to replace root qdisc on %s that brakebear did not install: %s", dev, strings.TrimSpace(root))
 }
 
 func (c *Controller) treeIntact(ctx context.Context, dev string) bool {
@@ -293,7 +313,7 @@ func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 
 	changed := c.rules[ipv6] != input
 	if changed || !c.rulesPresent(ctx, bin, rules) {
 		if !changed {
-			c.log.WithField("family", bin).Warn("Client mark rules were missing; restoring them")
+			c.log.WithField("family", bin).Warn("Client mark rules drifted from the expected set; rewriting them")
 		}
 		if _, err := run(ctx, []byte(input), bin+"-restore", "--noflush"); err != nil {
 			return fmt.Errorf("%s-restore: %w", bin, err)

@@ -23,7 +23,8 @@ var runCmd = &cobra.Command{ //nolint:gochecknoglobals
 	Long:  `Start BrakeBear daemon to monitor Docker containers and apply network limits.`,
 	RunE:  runBrakeBear,
 
-	SilenceUsage: true,
+	SilenceUsage:  true,
+	SilenceErrors: true,
 }
 
 func init() { //nolint:gochecknoinits
