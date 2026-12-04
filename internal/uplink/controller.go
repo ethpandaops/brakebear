@@ -220,7 +220,7 @@ func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 
 		if !changed {
 			c.log.WithField("family", bin).Warn("Client mark rules were missing; restoring them")
 		}
-		if _, err := run(ctx, []byte(input), restoreBinary(bin), "--noflush"); err != nil {
+		if _, err := run(ctx, []byte(input), bin+"-restore", "--noflush"); err != nil {
 			return fmt.Errorf("%s-restore: %w", bin, err)
 		}
 	}
@@ -283,15 +283,6 @@ func detectTables(ctx context.Context) map[bool]string {
 		}
 	}
 	return map[bool]string{false: "iptables", true: "ip6tables"}
-}
-
-func restoreBinary(bin string) string {
-	for _, backend := range []string{"-nft", "-legacy"} {
-		if base, ok := strings.CutSuffix(bin, backend); ok {
-			return base + "-restore" + backend
-		}
-	}
-	return bin + "-restore"
 }
 
 func defaultRouteInterface(ctx context.Context) (string, error) {
