@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/ethpandaops/brakebear/internal/types"
 )
 
@@ -98,4 +100,26 @@ func restoreInput(rules [][]string) string {
 	}
 	b.WriteString("COMMIT\n")
 	return b.String()
+}
+
+// TCLabels names the classes and leaf qdiscs of both uplink trees, so exported
+// tc series carry the direction, lane and client container they belong to.
+func TCLabels(cfg Config, devs Devices) map[string]map[string][]attribute.KeyValue {
+	out := map[string]map[string][]attribute.KeyValue{}
+	for dev, direction := range map[string]string{devs.Uplink: "upload", devs.Bridge: "download"} {
+		dir := attribute.String("brakebear.uplink.direction", direction)
+		labels := map[string][]attribute.KeyValue{
+			rootHandle:  {dir, attribute.String("brakebear.uplink.lane", "root")},
+			parentClass: {dir, attribute.String("brakebear.uplink.lane", "shared")},
+			otherClass:  {dir, attribute.String("brakebear.uplink.lane", "other")},
+			otherLeaf:   {dir, attribute.String("brakebear.uplink.lane", "other")},
+		}
+		for i, cl := range cfg.Clients {
+			lane := []attribute.KeyValue{dir, attribute.String("brakebear.uplink.lane", "client"), attribute.String("brakebear.uplink.client", cl.Name)}
+			labels[clientClass(i)] = lane
+			labels[clientLeaf(i)] = lane
+		}
+		out[dev] = labels
+	}
+	return out
 }

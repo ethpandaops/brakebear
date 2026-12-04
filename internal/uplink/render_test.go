@@ -65,3 +65,30 @@ func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestTCLabelsNameLanesPerDirection(t *testing.T) {
+	cfg := Config{Clients: []Client{{Name: "beacon"}, {Name: "execution"}}}
+	labels := TCLabels(cfg, Devices{Uplink: "eth0", Bridge: "br-abc"})
+	get := func(dev, handle, key string) string {
+		for _, kv := range labels[dev][handle] {
+			if string(kv.Key) == key {
+				return kv.Value.AsString()
+			}
+		}
+		return ""
+	}
+	for _, c := range []struct{ dev, handle, key, want string }{
+		{"eth0", "b0:11", "brakebear.uplink.client", "execution"},
+		{"eth0", "b2:", "brakebear.uplink.client", "execution"},
+		{"eth0", "b0:10", "brakebear.uplink.direction", "upload"},
+		{"br-abc", "b0:10", "brakebear.uplink.direction", "download"},
+		{"br-abc", "b1:", "brakebear.uplink.client", "beacon"},
+		{"br-abc", "b0:1", "brakebear.uplink.lane", "shared"},
+		{"br-abc", "af:", "brakebear.uplink.lane", "other"},
+		{"br-abc", "b0:ff", "brakebear.uplink.client", ""},
+	} {
+		if got := get(c.dev, c.handle, c.key); got != c.want {
+			t.Fatalf("%s %s %s = %q, want %q", c.dev, c.handle, c.key, got, c.want)
+		}
+	}
+}

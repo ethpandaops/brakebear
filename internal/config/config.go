@@ -170,6 +170,9 @@ func (c *Config) Validate() error {
 	if c.Uplink.Enabled && c.Observation.CollectOnly {
 		return errors.New("uplink shaping cannot run in collect_only mode")
 	}
+	if c.Uplink.Enabled && c.Observation.Enabled && c.Observation.HostNamespace == "" {
+		return errors.New("observing uplink shaping needs observation.host_namespace (for example /proc/1/ns/net)")
+	}
 	for _, cl := range c.Uplink.Clients {
 		for _, dc := range c.DockerContainers {
 			if dc.Name == cl.Name {

@@ -56,6 +56,17 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 	// Handle signals for graceful shutdown
 	go handleSignals(cancel)
 
+	var devices uplink.Devices
+	if cfg.Uplink.Enabled {
+		if devices, err = uplink.ResolveDevices(ctx, cfg.Uplink); err != nil {
+			return fmt.Errorf("uplink devices: %w", err)
+		}
+		if cfg.Observation.Enabled {
+			cfg.Observation.HostInterfaces = append(cfg.Observation.HostInterfaces, devices.Uplink, devices.Bridge)
+			cfg.Observation.TCLabels = uplink.TCLabels(cfg.Uplink, devices)
+		}
+	}
+
 	// Collect-only returns before even constructing a shaping service: every
 	// cleanup/reload/controller path remains unreachable.
 	var observer *observation.Runner
@@ -84,7 +95,7 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("uplink config: %w", err)
 		}
 		go func() {
-			uplinkDone <- controller.Run(ctx)
+			uplinkDone <- controller.Run(ctx, devices)
 			cancel()
 		}()
 	}

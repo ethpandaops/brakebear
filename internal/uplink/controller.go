@@ -59,8 +59,35 @@ func New(cfg Config, log logrus.FieldLogger) (*Controller, error) {
 	}, nil
 }
 
-// Run blocks until ctx is cancelled.
-func (c *Controller) Run(ctx context.Context) error {
+// Devices are the host interfaces the uplink trees live on.
+type Devices struct {
+	Uplink string
+	Bridge string
+}
+
+// ResolveDevices finds the uplink interface and the bridge of the configured
+// Docker network.
+func ResolveDevices(ctx context.Context, cfg Config) (Devices, error) {
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		return Devices{}, fmt.Errorf("docker client: %w", err)
+	}
+	defer cli.Close()
+	devs := Devices{Uplink: cfg.Interface}
+	if devs.Uplink == "" {
+		if devs.Uplink, err = defaultRouteInterface(ctx); err != nil {
+			return Devices{}, err
+		}
+	}
+	if devs.Bridge, err = bridgeName(ctx, cli, cfg.Network); err != nil {
+		return Devices{}, err
+	}
+	return devs, nil
+}
+
+// Run blocks until ctx is cancelled. It returns an error when shaping can no
+// longer be kept in place, including when the network's bridge changes.
+func (c *Controller) Run(ctx context.Context, devs Devices) error {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return fmt.Errorf("docker client: %w", err)
@@ -68,12 +95,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.cli = cli
 	defer cli.Close()
 
-	c.uplink = c.cfg.Interface
-	if c.uplink == "" {
-		if c.uplink, err = defaultRouteInterface(ctx); err != nil {
-			return err
-		}
-	}
+	c.uplink, c.bridge = devs.Uplink, devs.Bridge
 	c.tables = detectTables(ctx)
 	defer c.cleanup()
 
@@ -96,8 +118,8 @@ func (c *Controller) Run(ctx context.Context) error {
 			time.Sleep(debounce)
 		case <-ticker.C:
 		}
-		if err := c.reconcile(ctx); err != nil {
-			c.log.WithError(err).Error("Uplink reconcile failed")
+		if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
+			return fmt.Errorf("uplink reconcile: %w", err)
 		}
 	}
 }
@@ -134,14 +156,13 @@ func (c *Controller) watchEvents(ctx context.Context, changes chan<- struct{}) {
 }
 
 func (c *Controller) reconcile(ctx context.Context) error {
-	bridge, err := c.bridgeDevice(ctx)
+	bridge, err := bridgeName(ctx, c.cli, c.cfg.Network)
 	if err != nil {
 		return err
 	}
-	if c.bridge != "" && c.bridge != bridge {
-		c.removeTree(context.Background(), c.bridge)
+	if bridge != c.bridge {
+		return fmt.Errorf("network %s moved from bridge %s to %s", c.cfg.Network, c.bridge, bridge)
 	}
-	c.bridge = bridge
 	if err := c.ensureTree(ctx, c.uplink, c.upload); err != nil {
 		return err
 	}
@@ -157,16 +178,16 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) bridgeDevice(ctx context.Context) (string, error) {
-	nw, err := c.cli.NetworkInspect(ctx, c.cfg.Network, network.InspectOptions{})
+func bridgeName(ctx context.Context, cli *client.Client, name string) (string, error) {
+	nw, err := cli.NetworkInspect(ctx, name, network.InspectOptions{})
 	if err != nil {
-		return "", fmt.Errorf("inspect network %s: %w", c.cfg.Network, err)
+		return "", fmt.Errorf("inspect network %s: %w", name, err)
 	}
-	if name := nw.Options["com.docker.network.bridge.name"]; name != "" {
-		return name, nil
+	if bridge := nw.Options["com.docker.network.bridge.name"]; bridge != "" {
+		return bridge, nil
 	}
 	if len(nw.ID) < 12 {
-		return "", fmt.Errorf("network %s has no bridge device", c.cfg.Network)
+		return "", fmt.Errorf("network %s has no bridge device", name)
 	}
 	return "br-" + nw.ID[:12], nil
 }
