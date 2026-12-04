@@ -30,6 +30,18 @@ func TestRestoreInputMarksOnlyUplinkPathsPerClient(t *testing.T) {
 	}
 }
 
+func TestHTBBurstCoversGSOAndScalesWithRate(t *testing.T) {
+	for rate, want := range map[string]string{"20Mbps": "131072", "1Gbps": "131072", "10Gbps": "1250000"} {
+		r, err := types.ParseRate(rate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := htbBurst(r); got != want {
+			t.Fatalf("htbBurst(%s) = %s, want %s", rate, got, want)
+		}
+	}
+}
+
 func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 	limit, err := types.ParseRate("50Mbps")
 	if err != nil {
@@ -42,9 +54,9 @@ func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 	}
 	all := strings.Join(joined, "\n")
 	for _, want := range []string{
-		"tc class add dev eth0 parent b0: classid b0:1 htb rate 50mbit ceil 50mbit",
-		"tc class add dev eth0 parent b0:1 classid b0:10 htb rate 25mbit ceil 50mbit",
-		"tc class add dev eth0 parent b0:1 classid b0:11 htb rate 25mbit ceil 50mbit",
+		"tc class add dev eth0 parent b0: classid b0:1 htb rate 50mbit ceil 50mbit burst 131072 cburst 131072",
+		"tc class add dev eth0 parent b0:1 classid b0:10 htb rate 25mbit ceil 50mbit burst 131072 cburst 131072",
+		"tc class add dev eth0 parent b0:1 classid b0:11 htb rate 25mbit ceil 50mbit burst 131072 cburst 131072",
 		"tc filter add dev eth0 parent b0: protocol all prio 10 handle 0x2000000/0xf000000 fw classid b0:11",
 		"tc class add dev eth0 parent b0: classid b0:ff htb rate 100gbit ceil 100gbit",
 	} {

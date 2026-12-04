@@ -2,6 +2,7 @@ package uplink
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ethpandaops/brakebear/internal/types"
@@ -40,18 +41,26 @@ func tcRate(r *types.Rate) string {
 	return fmt.Sprintf("%d%s", r.Value, unit)
 }
 
+// htbBurst lets a class send a few full GSO/TSO packets back to back, or one
+// millisecond at its rate when that is larger. The tc default is one MTU, so
+// every offloaded packet would otherwise exceed the bucket.
+func htbBurst(r *types.Rate) string {
+	const gsoPackets = 2 * 65536
+	return strconv.FormatUint(max(gsoPackets, r.ToBytes()/1000), 10)
+}
+
 func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
 	share := *limit
 	share.Value = max(limit.Value/uint64(clients), 1)
 	cmds := [][]string{
 		{"tc", "qdisc", "replace", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
-		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(limit), "ceil", tcRate(limit)},
+		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(limit), "ceil", tcRate(limit), "burst", htbBurst(limit), "cburst", htbBurst(limit)},
 		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "quantum", "60000"},
 		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
 	}
 	for i := range clients {
 		cmds = append(cmds,
-			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(&share), "ceil", tcRate(limit)},
+			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(&share), "ceil", tcRate(limit), "burst", htbBurst(&share), "cburst", htbBurst(limit)},
 			[]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i), "fq_codel"},
 			[]string{"tc", "filter", "add", "dev", dev, "parent", rootHandle, "protocol", "all", "prio", "10",
 				"handle", fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i)},
