@@ -17,9 +17,10 @@ RUN go mod download
 COPY . .
 
 # Build the application
+ARG VERSION=""
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -a -installsuffix cgo \
-    -ldflags '-extldflags "-static" -s -w' \
+    -ldflags "-extldflags '-static' -s -w -X github.com/ethpandaops/brakebear/internal/observation.version=${VERSION}" \
     -o brakebear \
     cmd/brakebear/main.go
 
