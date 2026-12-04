@@ -1,0 +1,92 @@
+package uplink
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/ethpandaops/brakebear/internal/types"
+)
+
+const (
+	chainName   = "BRAKEBEAR_UPLINK"
+	markMask    = 0x0f000000
+	markShift   = 24
+	rootHandle  = "b0:"
+	parentClass = "b0:1"
+	otherClass  = "b0:ff"
+	otherLeaf   = "af:"
+	otherRate   = "100gbit"
+)
+
+type clientAddrs struct {
+	IPv4 string
+	IPv6 string
+}
+
+func clientMark(i int) uint32 {
+	return uint32(i+1) << markShift
+}
+
+func clientClass(i int) string {
+	return fmt.Sprintf("b0:%x", 0x10+i)
+}
+
+func clientLeaf(i int) string {
+	return fmt.Sprintf("%x:", 0xb1+i)
+}
+
+func tcRate(r *types.Rate) string {
+	unit := map[string]string{"bps": "bit", "kbps": "kbit", "mbps": "mbit", "gbps": "gbit"}[r.Unit]
+	return fmt.Sprintf("%d%s", r.Value, unit)
+}
+
+func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
+	share := *limit
+	share.Value = max(limit.Value/uint64(clients), 1)
+	cmds := [][]string{
+		{"tc", "qdisc", "replace", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
+		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(limit), "ceil", tcRate(limit)},
+		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "quantum", "60000"},
+		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
+	}
+	for i := range clients {
+		cmds = append(cmds,
+			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(&share), "ceil", tcRate(limit)},
+			[]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i), "fq_codel"},
+			[]string{"tc", "filter", "add", "dev", dev, "parent", rootHandle, "protocol", "all", "prio", "10",
+				"handle", fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i)},
+		)
+	}
+	return cmds
+}
+
+func markRules(uplink string, addrs []clientAddrs, ipv6 bool) [][]string {
+	var rules [][]string
+	for i, a := range addrs {
+		ip, prefix := a.IPv4, "/32"
+		if ipv6 {
+			ip, prefix = a.IPv6, "/128"
+		}
+		if ip == "" {
+			continue
+		}
+		mark := fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask)
+		rules = append(rules,
+			[]string{"-o", uplink, "-s", ip + prefix, "-j", "MARK", "--set-xmark", mark},
+			[]string{"-i", uplink, "-d", ip + prefix, "-j", "MARK", "--set-xmark", mark},
+		)
+	}
+	return rules
+}
+
+func restoreInput(rules [][]string) string {
+	var b strings.Builder
+	b.WriteString("*mangle\n")
+	fmt.Fprintf(&b, ":%s - [0:0]\n", chainName)
+	fmt.Fprintf(&b, "-F %s\n", chainName)
+	for _, r := range rules {
+		fmt.Fprintf(&b, "-A %s %s\n", chainName, strings.Join(r, " "))
+	}
+	b.WriteString("COMMIT\n")
+	return b.String()
+}

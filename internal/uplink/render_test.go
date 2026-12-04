@@ -1,0 +1,55 @@
+package uplink
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/ethpandaops/brakebear/internal/types"
+)
+
+func TestRestoreInputMarksOnlyUplinkPathsPerClient(t *testing.T) {
+	addrs := []clientAddrs{{IPv4: "172.18.0.2", IPv6: "2604:a880::b"}, {}, {IPv4: "172.18.0.4"}}
+
+	v4 := restoreInput(markRules("eth0", addrs, false))
+	for _, want := range []string{
+		"-A BRAKEBEAR_UPLINK -o eth0 -s 172.18.0.2/32 -j MARK --set-xmark 0x1000000/0xf000000",
+		"-A BRAKEBEAR_UPLINK -i eth0 -d 172.18.0.2/32 -j MARK --set-xmark 0x1000000/0xf000000",
+		"-A BRAKEBEAR_UPLINK -o eth0 -s 172.18.0.4/32 -j MARK --set-xmark 0x3000000/0xf000000",
+	} {
+		if !strings.Contains(v4, want) {
+			t.Fatalf("missing %q in\n%s", want, v4)
+		}
+	}
+	if strings.Contains(v4, "0x2000000") {
+		t.Fatalf("client without an address got a rule:\n%s", v4)
+	}
+
+	v6 := restoreInput(markRules("eth0", addrs, true))
+	if !strings.Contains(v6, "-i eth0 -d 2604:a880::b/128 -j MARK --set-xmark 0x1000000/0xf000000") || strings.Contains(v6, "172.18") {
+		t.Fatalf("unexpected ip6tables input:\n%s", v6)
+	}
+}
+
+func TestTreeCommandsShareOneParentLimit(t *testing.T) {
+	limit, err := types.ParseRate("50Mbps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmds := treeCommands("eth0", limit, 2)
+	var joined []string
+	for _, c := range cmds {
+		joined = append(joined, strings.Join(c, " "))
+	}
+	all := strings.Join(joined, "\n")
+	for _, want := range []string{
+		"tc class add dev eth0 parent b0: classid b0:1 htb rate 50mbit ceil 50mbit",
+		"tc class add dev eth0 parent b0:1 classid b0:10 htb rate 25mbit ceil 50mbit",
+		"tc class add dev eth0 parent b0:1 classid b0:11 htb rate 25mbit ceil 50mbit",
+		"tc filter add dev eth0 parent b0: protocol all prio 10 handle 0x2000000/0xf000000 fw classid b0:11",
+		"tc class add dev eth0 parent b0: classid b0:ff htb rate 100gbit ceil 100gbit",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %q in\n%s", want, all)
+		}
+	}
+}

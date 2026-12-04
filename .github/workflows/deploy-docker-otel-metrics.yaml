@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - otel-metrics
+      - uplink-shaping
 
 jobs:
   build-and-push-image:
@@ -37,7 +38,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
           tags: |
-            type=sha,prefix=otel-metrics-,format=short
+            type=sha,prefix={{branch}}-,format=short
             type=ref,event=branch
 
       - name: Build and push Docker image

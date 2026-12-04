@@ -14,6 +14,7 @@ import (
 	"github.com/ethpandaops/brakebear/internal/config"
 	"github.com/ethpandaops/brakebear/internal/observation"
 	"github.com/ethpandaops/brakebear/internal/service"
+	"github.com/ethpandaops/brakebear/internal/uplink"
 )
 
 var runCmd = &cobra.Command{ //nolint:gochecknoglobals
@@ -76,6 +77,25 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	uplinkDone := make(chan error, 1)
+	if cfg.Uplink.Enabled {
+		controller, err := uplink.New(cfg.Uplink, logrus.StandardLogger())
+		if err != nil {
+			return fmt.Errorf("uplink config: %w", err)
+		}
+		go func() {
+			uplinkDone <- controller.Run(ctx)
+			cancel()
+		}()
+	}
+	if len(cfg.DockerContainers) == 0 {
+		<-ctx.Done()
+		if cfg.Uplink.Enabled {
+			return <-uplinkDone
+		}
+		return nil
+	}
+
 	// Create and start the BrakeBear service
 	brakebearService := service.NewService(cfg, logrus.WithField("package", "service"))
 	if brakebearService == nil {
@@ -97,6 +117,11 @@ func runBrakeBear(cmd *cobra.Command, args []string) error {
 	if err := brakebearService.Stop(); err != nil {
 		logrus.WithError(err).Error("Error during service shutdown")
 		return fmt.Errorf("failed to stop BrakeBear service: %w", err)
+	}
+	if cfg.Uplink.Enabled {
+		if err := <-uplinkDone; err != nil {
+			return fmt.Errorf("uplink shaping: %w", err)
+		}
 	}
 
 	logrus.Info("BrakeBear daemon stopped gracefully")
