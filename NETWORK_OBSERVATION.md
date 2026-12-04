@@ -73,9 +73,11 @@ with a 100 ms deadline each. All points of one collection share its timestamp,
 taken before the reads; `brakebear.observer.collection.read_span` is the time
 from that timestamp to the end of the last read. Export runs separately: samples
 wait in a bounded buffer (100,000 points, oldest dropped first and counted in
-`brakebear.observer.collections.dropped`), each export takes at most 10,000
+`brakebear.observer.collections.dropped`), each export takes at most 1,000
 points, and OTLP retries back off from 250 ms to 2 s for at most 20 s. A slow or
-unavailable receiver therefore delays delivery, never sampling. A sample that is
+unavailable receiver therefore delays delivery, never sampling. Only an export
+the receiver rejected as a whole goes back to the buffer; the points a receiver
+rejects in a partial success are not sent again. A sample that is
 late because the previous one took longer than the interval is counted in
 `brakebear.observer.collections.skipped`.
 
