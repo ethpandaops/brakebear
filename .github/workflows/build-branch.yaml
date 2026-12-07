@@ -1,0 +1,108 @@
+name: Build branch docker image
+
+# Builds a branch's image and publishes it to ghcr.io/ethpandaops/brakebear as
+# <branch> and <branch>-<sha7>, for linux/amd64 and linux/arm64:
+#
+# - Same-repository pull requests labelled `build-docker-image` build their
+#   head commit on every push.
+# - Manual dispatch builds the selected branch, optionally under a custom name.
+#
+# This triggers on `pull_request`, NOT `pull_request_target`: fork PRs get no
+# package write access and are skipped. Dispatch the workflow on a trusted
+# branch to publish one. Names that would overwrite master or release images
+# are refused.
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+  workflow_dispatch:
+    inputs:
+      docker_tag:
+        description: "Docker tag (defaults to the branch name)"
+        required: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'build-docker-image' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Resolve image tags
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      build_docker: ${{ steps.resolve.outputs.build_docker }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      tags: ${{ steps.resolve.outputs.tags }}
+    steps:
+      - name: Resolve name and tags
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          LABELLED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'build-docker-image') }}
+          SAME_REPOSITORY: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          MANUAL_TAG: ${{ inputs.docker_tag }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          name="${MANUAL_TAG:-${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}}"
+          # Docker tags allow [A-Za-z0-9_.-] only.
+          name="${name//[^A-Za-z0-9_.-]/-}"
+
+          build_docker="false"
+          case "$EVENT" in
+            workflow_dispatch) build_docker="true" ;;
+            pull_request)
+              if [[ "$LABELLED" == "true" && "$SAME_REPOSITORY" == "true" ]]; then
+                build_docker="true"
+              elif [[ "$LABELLED" == "true" ]]; then
+                echo "Skipping fork PR; dispatch this workflow on a trusted branch instead."
+              fi
+              ;;
+          esac
+
+          if [[ -z "$name" || "$name" == "master" || "$name" == "main" || "$name" == "latest" || "$name" =~ ^v?[0-9] ]]; then
+            echo "Refusing docker tag '$name'"
+            build_docker="false"
+          fi
+
+          {
+            echo "build_docker=$build_docker"
+            echo "sha=$HEAD_SHA"
+            echo "tags=ghcr.io/${GITHUB_REPOSITORY}:${name},ghcr.io/${GITHUB_REPOSITORY}:${name}-${HEAD_SHA:0:7}"
+          } >> "$GITHUB_OUTPUT"
+
+  build_docker:
+    name: Build docker image
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.build_docker == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.sha }} # the branch head, not the PR merge commit
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        uses: docker/build-push-action@48aba3b46d1b1fec4febb7c5d0c644b249a11355 # v6.10.0
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ needs.prepare.outputs.tags }}
+          labels: org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+          build-args: VERSION=${{ needs.prepare.outputs.sha }}
