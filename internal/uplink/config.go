@@ -86,6 +86,11 @@ func (c *Config) emulation() (*emulation, error) {
 		return nil, nil
 	}
 	e := &emulation{}
+	for name, v := range map[string]string{"uplink.latency": c.Latency, "uplink.jitter": c.Jitter} {
+		if strings.Contains(v, ".") {
+			return nil, fmt.Errorf("%s %q: use a whole number in a smaller unit", name, v)
+		}
+	}
 	if c.Latency != "" {
 		d, err := types.ParseDuration(c.Latency)
 		if err != nil {

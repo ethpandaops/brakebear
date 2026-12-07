@@ -23,6 +23,7 @@ import (
 const (
 	commandTimeout   = 10 * time.Second
 	reconcileTimeout = 30 * time.Second
+	cleanupTimeout   = 20 * time.Second
 	retryDelay       = 2 * time.Second
 	debounce         = 200 * time.Millisecond
 )
@@ -40,6 +41,7 @@ type Controller struct {
 	rules     map[bool]string
 	installed map[string]bool
 	tables    map[bool]string
+	chains    map[bool]bool
 	emu       *emulation
 }
 
@@ -60,6 +62,7 @@ func New(cfg Config, log logrus.FieldLogger) (*Controller, error) {
 		interval:  interval,
 		rules:     map[bool]string{},
 		installed: map[string]bool{},
+		chains:    map[bool]bool{},
 	}, nil
 }
 
@@ -116,7 +119,7 @@ func resolveDevices(ctx context.Context, cli *client.Client, cfg Config) (Device
 // Run blocks until ctx is cancelled. It returns an error when shaping can no
 // longer be kept in place, including when the uplink or the network's bridge
 // changes, so that a restart rebuilds everything from scratch.
-func (c *Controller) Run(ctx context.Context, devs Devices) error {
+func (c *Controller) Run(ctx context.Context, devs Devices) (retErr error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return fmt.Errorf("docker client: %w", err)
@@ -126,7 +129,11 @@ func (c *Controller) Run(ctx context.Context, devs Devices) error {
 
 	c.devs = devs
 	c.tables = detectTables(ctx)
-	defer c.cleanup()
+	defer func() {
+		if err := c.cleanup(); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("uplink cleanup: %w", err))
+		}
+	}()
 
 	if err := c.reconcile(ctx); err != nil {
 		return fmt.Errorf("initial uplink setup: %w", err)
@@ -195,15 +202,21 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	if devs != c.devs {
 		return fmt.Errorf("devices moved from %+v to %+v", c.devs, devs)
 	}
+	states := map[string]tcState{}
 	for _, dev := range []string{devs.Uplink, devs.Bridge} {
-		if err := c.checkRoot(ctx, dev); err != nil {
+		st, err := readState(dev)
+		if err != nil {
 			return err
 		}
+		if owner, desc := st.owner(); owner == rootForeign {
+			return fmt.Errorf("refusing to replace qdiscs on %s that brakebear did not install: %s", dev, desc)
+		}
+		states[dev] = st
 	}
-	if err := c.ensureTree(ctx, devs.Uplink, c.upload); err != nil {
+	if err := c.ensureTree(ctx, devs.Uplink, c.upload, states[devs.Uplink]); err != nil {
 		return err
 	}
-	if err := c.ensureTree(ctx, devs.Bridge, c.download); err != nil {
+	if err := c.ensureTree(ctx, devs.Bridge, c.download, states[devs.Bridge]); err != nil {
 		return err
 	}
 	addrs, err := c.clientAddrs(ctx)
@@ -238,26 +251,29 @@ func (c *Controller) clientAddrs(ctx context.Context) ([]clientAddrs, error) {
 	return out, nil
 }
 
-func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Rate) error {
-	root, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
-	if err != nil {
-		return fmt.Errorf("read root qdisc on %s: %w", dev, err)
-	}
-	switch {
-	case strings.Contains(root, "htb "+rootHandle+" root"):
-		if c.installed[dev] && c.treeIntact(ctx, dev) {
+func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Rate, st tcState) error {
+	bits := limit.ToBytes() * 8
+	if owner, _ := st.owner(); owner == rootOurs {
+		problems := st.problems(bits, len(c.cfg.Clients), c.emu)
+		if c.installed[dev] && len(problems) == 0 {
 			return nil
 		}
-		c.log.WithField("device", dev).Warn("Replacing an incomplete or leftover uplink tree")
-		c.removeTree(ctx, dev)
-	case !isDefaultRoot(root):
-		return foreignRoot(dev, root)
+		reason := "left by an earlier run"
+		if c.installed[dev] {
+			reason = "drifted"
+		}
+		c.log.WithFields(logrus.Fields{"device": dev, "problems": problems}).Warn("Replacing an uplink tree that " + reason)
+		if err := c.removeTree(ctx, dev); err != nil {
+			return err
+		}
 	}
-	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(limit.ToBytes() * 8)}).Info("Installing uplink tree")
+	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(bits)}).Info("Installing uplink tree")
 	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients), c.emu) {
 		if _, err := run(ctx, nil, cmd...); err != nil {
-			c.removeTree(context.Background(), dev)
-			return fmt.Errorf("install tree on %s: %w", dev, err)
+			if strings.Contains(strings.Join(cmd, " "), "root handle "+rootHandle) {
+				return fmt.Errorf("install tree on %s: %w", dev, err)
+			}
+			return errors.Join(fmt.Errorf("install tree on %s: %w", dev, err), c.removeTree(context.Background(), dev))
 		}
 	}
 	for i, cl := range c.cfg.Clients {
@@ -267,77 +283,26 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 	return nil
 }
 
-func (c *Controller) checkRoot(ctx context.Context, dev string) error {
-	root, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
-	if err != nil {
-		return fmt.Errorf("read root qdisc on %s: %w", dev, err)
-	}
-	if strings.Contains(root, "htb "+rootHandle+" root") || isDefaultRoot(root) {
-		return nil
-	}
-	return foreignRoot(dev, root)
-}
-
-func foreignRoot(dev, root string) error {
-	return fmt.Errorf("refusing to replace root qdisc on %s that brakebear did not install: %s", dev, strings.TrimSpace(root))
-}
-
-func (c *Controller) treeIntact(ctx context.Context, dev string) bool {
-	classes, err := run(ctx, nil, "tc", "class", "show", "dev", dev)
-	if err != nil {
-		return false
-	}
-	filters, err := run(ctx, nil, "tc", "filter", "show", "dev", dev, "parent", rootHandle)
-	if err != nil {
-		return false
-	}
-	qdiscs, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev)
-	if err != nil {
-		return false
-	}
-	for i := range c.cfg.Clients {
-		if !strings.Contains(qdiscs, "qdisc "+leafKind(c.emu)+" "+clientLeaf(i)+" parent "+clientClass(i)+" ") {
-			return false
-		}
-	}
-	for _, want := range expectedClasses(len(c.cfg.Clients)) {
-		if !strings.Contains(classes, "class htb "+want+" ") {
-			return false
-		}
-	}
-	for i := range c.cfg.Clients {
-		if !strings.Contains(filters, fmt.Sprintf("0x%x/0x%x classid %s", clientMark(i), markMask, clientClass(i))) {
-			return false
-		}
-	}
-	return true
-}
-
-// A root qdisc with handle 0: is the kernel's default, never one an operator configured.
-func isDefaultRoot(show string) bool {
-	fields := strings.Fields(show)
-	return len(fields) >= 4 && fields[0] == "qdisc" && fields[2] == "0:" && fields[3] == "root"
-}
-
 func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 bool) error {
 	bin := c.tables[ipv6]
 	rules := markRules(c.devs, addrs, ipv6)
 	input := restoreInput(rules)
-	changed := c.rules[ipv6] != input
-	if changed || !c.rulesPresent(ctx, bin, rules) {
-		if !changed {
-			c.log.WithField("family", bin).Warn("Client mark rules drifted from the expected set; rewriting them")
-		}
-		if _, err := run(ctx, []byte(input), bin+"-restore", "--noflush"); err != nil {
-			return fmt.Errorf("%s-restore: %w", bin, err)
-		}
-	}
-	jumps, err := c.jumpCount(ctx, bin)
+	table, err := mangle(ctx, bin)
 	if err != nil {
 		return err
 	}
-	if jumps == 0 {
-		if _, err := run(ctx, nil, bin, "-t", "mangle", "-I", "FORWARD", "1", "-j", chainName); err != nil {
+	c.chains[ipv6] = true
+	changed := c.rules[ipv6] != input
+	if changed || !c.rulesPresent(ctx, bin, table, rules) {
+		if !changed {
+			c.log.WithField("family", bin).Warn("Client mark rules drifted from the expected set; rewriting them")
+		}
+		if _, err := run(ctx, []byte(input), bin+"-restore", "-w", "--noflush"); err != nil {
+			return fmt.Errorf("%s-restore: %w", bin, err)
+		}
+	}
+	if jumpCount(table) == 0 {
+		if _, err := run(ctx, nil, bin, "-w", "-t", "mangle", "-I", "FORWARD", "1", "-j", chainName); err != nil {
 			return fmt.Errorf("%s jump: %w", bin, err)
 		}
 	}
@@ -348,71 +313,99 @@ func (c *Controller) ensureMarks(ctx context.Context, addrs []clientAddrs, ipv6 
 	return nil
 }
 
-func (c *Controller) jumpCount(ctx context.Context, bin string) (int, error) {
-	out, err := run(ctx, nil, bin, "-t", "mangle", "-S", "FORWARD")
+func mangle(ctx context.Context, bin string) (string, error) {
+	out, err := run(ctx, nil, bin, "-w", "-t", "mangle", "-S")
 	if err != nil {
-		return 0, fmt.Errorf("%s list FORWARD: %w", bin, err)
+		return "", fmt.Errorf("%s list mangle: %w", bin, err)
 	}
-	return strings.Count(out, "-A FORWARD -j "+chainName+"\n"), nil
+	return out, nil
 }
 
-func (c *Controller) rulesPresent(ctx context.Context, bin string, rules [][]string) bool {
-	out, err := run(ctx, nil, bin, "-t", "mangle", "-S", chainName)
-	if err != nil {
-		return false
-	}
-	if strings.Count(out, "-A "+chainName+" ") != len(rules) {
+func jumpCount(table string) int {
+	return strings.Count(table, "-A FORWARD -j "+chainName+"\n")
+}
+
+func chainExists(table string) bool {
+	return strings.Contains(table, "-N "+chainName+"\n")
+}
+
+func (c *Controller) rulesPresent(ctx context.Context, bin, table string, rules [][]string) bool {
+	if !chainExists(table) || strings.Count(table, "-A "+chainName+" ") != len(rules) {
 		return false
 	}
 	for _, r := range rules {
-		if _, err := run(ctx, nil, append([]string{bin, "-t", "mangle", "-C", chainName}, r...)...); err != nil {
+		if _, err := run(ctx, nil, append([]string{bin, "-w", "-t", "mangle", "-C", chainName}, r...)...); err != nil {
 			return false
 		}
 	}
 	return true
 }
 
-func (c *Controller) removeTree(ctx context.Context, dev string) {
-	out, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev, "root")
-	if err != nil || !strings.Contains(out, "htb "+rootHandle+" root") {
-		return
+// removeTree deletes the device's root only while it is still brakebear's
+// b0: HTB; the handle in the delete makes the kernel refuse any other root.
+func (c *Controller) removeTree(ctx context.Context, dev string) error {
+	st, err := readState(dev)
+	if err != nil {
+		return err
 	}
-	if _, err := run(ctx, nil, "tc", "qdisc", "del", "dev", dev, "root"); err != nil {
-		c.log.WithError(err).WithField("device", dev).Error("Removing uplink tree failed")
+	if owner, _ := st.owner(); owner != rootOurs {
+		delete(c.installed, dev)
+		return nil
+	}
+	if _, err := run(ctx, nil, "tc", "qdisc", "del", "dev", dev, "root", "handle", rootHandle); err != nil {
+		return fmt.Errorf("remove uplink tree on %s: %w", dev, err)
 	}
 	delete(c.installed, dev)
+	return nil
 }
 
-func (c *Controller) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*commandTimeout)
+// cleanup removes only what this run installed, and verifies it is gone.
+func (c *Controller) cleanup() error {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
+	var errs []error
 	for _, dev := range []string{c.devs.Uplink, c.devs.Bridge} {
-		if dev != "" {
-			c.removeTree(ctx, dev)
+		if c.installed[dev] {
+			errs = append(errs, c.removeTree(ctx, dev))
 		}
 	}
-	clean := true
-	for _, bin := range c.tables {
-		for jumps, err := c.jumpCount(ctx, bin); err == nil && jumps > 0; jumps-- {
-			if _, err := run(ctx, nil, bin, "-t", "mangle", "-D", "FORWARD", "-j", chainName); err != nil {
-				c.log.WithError(err).Error("Removing mark jump failed")
-				clean = false
-				break
-			}
+	for ipv6, bin := range c.tables {
+		if c.chains[ipv6] {
+			errs = append(errs, removeChain(ctx, bin))
 		}
-		if _, err := run(ctx, nil, bin, "-t", "mangle", "-S", chainName); err != nil {
-			continue
+	}
+	if err := errors.Join(errs...); err != nil {
+		c.log.WithError(err).Error("Uplink shaping not fully removed")
+		return err
+	}
+	c.log.Info("Uplink shaping removed")
+	return nil
+}
+
+func removeChain(ctx context.Context, bin string) error {
+	table, err := mangle(ctx, bin)
+	if err != nil {
+		return err
+	}
+	for range jumpCount(table) {
+		if _, err := run(ctx, nil, bin, "-w", "-t", "mangle", "-D", "FORWARD", "-j", chainName); err != nil {
+			return fmt.Errorf("%s remove jump: %w", bin, err)
 		}
+	}
+	if chainExists(table) {
 		for _, args := range [][]string{{"-F", chainName}, {"-X", chainName}} {
-			if _, err := run(ctx, nil, append([]string{bin, "-t", "mangle"}, args...)...); err != nil {
-				c.log.WithError(err).Error("Removing mark chain failed")
-				clean = false
+			if _, err := run(ctx, nil, append([]string{bin, "-w", "-t", "mangle"}, args...)...); err != nil {
+				return fmt.Errorf("%s remove chain: %w", bin, err)
 			}
 		}
 	}
-	if clean {
-		c.log.Info("Uplink shaping removed")
+	if table, err = mangle(ctx, bin); err != nil {
+		return err
 	}
+	if jumpCount(table) > 0 || chainExists(table) {
+		return fmt.Errorf("%s still has %s after cleanup", bin, chainName)
+	}
+	return nil
 }
 
 // detectTables picks the iptables backend Docker's own chains live in, so the

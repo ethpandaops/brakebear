@@ -67,20 +67,6 @@ func TestValidateRejectsTruncatedAndStarvedRates(t *testing.T) {
 	}
 }
 
-func TestDefaultRootDetection(t *testing.T) {
-	for show, want := range map[string]bool{
-		"qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024\n": true,
-		"qdisc noqueue 0: root refcnt 2\n":                          true,
-		"qdisc mq 0: root\n":                                        true,
-		"qdisc htb 1: root refcnt 2 r2q 10 default 0x10\n":          false,
-		"qdisc cake 8001: root refcnt 2 bandwidth 50Mbit\n":         false,
-	} {
-		if got := isDefaultRoot(show); got != want {
-			t.Fatalf("isDefaultRoot(%q) = %v, want %v", show, got, want)
-		}
-	}
-}
-
 func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 	limit, err := types.ParseRate("50Mbps")
 	if err != nil {

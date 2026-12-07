@@ -2,9 +2,9 @@ package uplink
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -44,14 +44,6 @@ func tcRate(bits uint64) string {
 	return fmt.Sprintf("%dbit", bits)
 }
 
-func expectedClasses(clients int) []string {
-	out := []string{parentClass, otherClass}
-	for i := range clients {
-		out = append(out, clientClass(i))
-	}
-	return out
-}
-
 // htbBurst lets a class send two full 64 KiB GSO/TSO packets back to back, or
 // one millisecond at its rate when that is larger. tc's default is one MTU, so
 // every offloaded packet would otherwise exceed the bucket.
@@ -64,7 +56,7 @@ func treeCommands(dev string, limit *types.Rate, clients int, emu *emulation) []
 	total := limit.ToBytes() * 8
 	share := total / uint64(clients)
 	cmds := [][]string{
-		{"tc", "qdisc", "replace", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
+		{"tc", "qdisc", "add", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
 		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(total), "ceil", tcRate(total), "burst", htbBurst(total), "cburst", htbBurst(total)},
 		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "burst", otherBurst, "cburst", otherBurst, "quantum", "60000"},
 		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
@@ -81,14 +73,12 @@ func treeCommands(dev string, limit *types.Rate, clients int, emu *emulation) []
 }
 
 // leafQdisc is the queue at the end of a client lane: fq_codel, or netem when
-// latency, jitter or loss is configured. netem holds every delayed packet, so
-// its limit covers twice the lane's ceiling over the delay, in 1500 B packets.
+// latency, jitter or loss is configured.
 func leafQdisc(ceilBits uint64, emu *emulation) []string {
 	if emu == nil {
 		return []string{"fq_codel"}
 	}
-	inFlight := ceilBits / 8 * uint64(emu.delay+emu.jitter) / uint64(time.Second) / 1500
-	args := []string{"netem", "limit", strconv.FormatUint(max(1000, 2*inFlight), 10)}
+	args := []string{"netem", "limit", strconv.FormatUint(uint64(netemLimit(ceilBits, emu)), 10)}
 	if emu.delay > 0 {
 		args = append(args, "delay", fmt.Sprintf("%dus", emu.delay.Microseconds()))
 		if emu.jitter > 0 {
@@ -101,11 +91,12 @@ func leafQdisc(ceilBits uint64, emu *emulation) []string {
 	return args
 }
 
-func leafKind(emu *emulation) string {
-	if emu == nil {
-		return "fq_codel"
-	}
-	return "netem"
+// netemLimit is netem's queue length in packets. netem holds every delayed
+// packet, so it covers twice the lane's ceiling over the delay in 1500 B
+// packets, and never fewer than netem's own default of 1000.
+func netemLimit(ceilBits uint64, emu *emulation) uint32 {
+	inFlight := float64(ceilBits) / 8 * (emu.delay + emu.jitter).Seconds() / 1500
+	return uint32(math.Min(math.Max(1000, 2*inFlight), math.MaxUint32))
 }
 
 func markRules(devs Devices, addrs []clientAddrs, ipv6 bool) [][]string {
