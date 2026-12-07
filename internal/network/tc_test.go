@@ -4,6 +4,7 @@ import (
 	"io"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -13,6 +14,7 @@ import (
 const (
 	cidrExclusion = "cidr"
 	tcFilter      = "filter"
+	netemKind     = "netem"
 )
 
 func newTestTCManager() *TCManager {
@@ -98,5 +100,68 @@ func TestTooManyExclusionFiltersAreAnError(t *testing.T) {
 	var cmds [][]string
 	if err := newTestTCManager().applyEgressLimits("eth0", limits, &cmds); err == nil {
 		t.Fatal("131070 port exclusion filters were placed on one interface")
+	}
+}
+
+// netemArgs returns the arguments after "netem" in each direction.
+func netemArgs(t *testing.T, limits *types.NetworkLimits) [][]string {
+	t.Helper()
+	var netems [][]string
+	for _, c := range shapingCommands(t, limits) {
+		for i, w := range c {
+			if w == netemKind {
+				netems = append(netems, c[i+1:])
+			}
+		}
+	}
+	if len(netems) != 2 {
+		t.Fatalf("want a netem per direction, got %v", netems)
+	}
+	return netems
+}
+
+func TestNetemSplitsTheRoundTripExactly(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ latency, jitter string }{{"1ms", "1ms"}, {"51ms", "11ms"}, {"500us", "100us"}, {"3us", "1us"}} {
+		latency, err := types.ParseDuration(c.latency)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jitter, err := types.ParseDuration(c.jitter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var delaySum, jitterSum time.Duration
+		netems := netemArgs(t, &types.NetworkLimits{Latency: latency, Jitter: jitter})
+		for _, args := range netems {
+			d, err := time.ParseDuration(args[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := time.ParseDuration(args[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			delaySum, jitterSum = delaySum+d, jitterSum+j
+		}
+		//nolint:gosec // Test durations are a few milliseconds.
+		if delaySum != time.Duration(latency.ToNanoseconds()) || jitterSum != time.Duration(jitter.ToNanoseconds()) {
+			t.Errorf("latency %s jitter %s: egress + ingress is delay %v jitter %v (netem %v)", c.latency, c.jitter, delaySum, jitterSum, netems)
+		}
+	}
+}
+
+func TestNetemKeepsTheLossAsConfigured(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"0.001%", "0.125%", "5%"} {
+		loss, err := types.ParseLoss(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range netemArgs(t, &types.NetworkLimits{Loss: loss}) {
+			if args[1] != s {
+				t.Errorf("loss %s becomes netem loss %s", s, args[1])
+			}
+		}
 	}
 }

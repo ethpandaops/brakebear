@@ -402,18 +402,16 @@ func (t *TCManager) applyEgressLimits(ifaceName string, limits *types.NetworkLim
 
 		if limits.Latency != nil {
 			// Halve the latency since it applies to both egress and ingress (total RTT = 2x one-way)
-			latencyMs := (limits.Latency.ToNanoseconds() / 1000000) / 2
-			netemCmd = append(netemCmd, "delay", fmt.Sprintf("%dms", latencyMs))
+			netemCmd = append(netemCmd, "delay", halfDuration(limits.Latency))
 
 			if limits.Jitter != nil {
 				// Halve jitter as well to maintain proportion with latency
-				jitterMs := (limits.Jitter.ToNanoseconds() / 1000000) / 2
-				netemCmd = append(netemCmd, fmt.Sprintf("%dms", jitterMs))
+				netemCmd = append(netemCmd, halfDuration(limits.Jitter))
 			}
 		}
 
 		if limits.Loss != nil {
-			netemCmd = append(netemCmd, "loss", fmt.Sprintf("%.2f%%", *limits.Loss))
+			netemCmd = append(netemCmd, "loss", strconv.FormatFloat(*limits.Loss, 'f', -1, 64)+"%")
 		}
 
 		*commands = append(*commands, netemCmd)
@@ -480,18 +478,16 @@ func (t *TCManager) applyIngressLimits(ifaceName string, limits *types.NetworkLi
 
 		if limits.Latency != nil {
 			// Halve the latency since it applies to both egress and ingress (total RTT = 2x one-way)
-			latencyMs := (limits.Latency.ToNanoseconds() / 1000000) / 2
-			netemCmd = append(netemCmd, "delay", fmt.Sprintf("%dms", latencyMs))
+			netemCmd = append(netemCmd, "delay", halfDuration(limits.Latency))
 
 			if limits.Jitter != nil {
 				// Halve jitter as well to maintain proportion with latency
-				jitterMs := (limits.Jitter.ToNanoseconds() / 1000000) / 2
-				netemCmd = append(netemCmd, fmt.Sprintf("%dms", jitterMs))
+				netemCmd = append(netemCmd, halfDuration(limits.Jitter))
 			}
 		}
 
 		if limits.Loss != nil {
-			netemCmd = append(netemCmd, "loss", fmt.Sprintf("%.2f%%", *limits.Loss))
+			netemCmd = append(netemCmd, "loss", strconv.FormatFloat(*limits.Loss, 'f', -1, 64)+"%")
 		}
 
 		*commands = append(*commands, netemCmd)
@@ -522,6 +518,12 @@ func (t *TCManager) applyIngressLimits(ifaceName string, limits *types.NetworkLi
 	}).Debug("Set up IFB-based ingress limits")
 
 	return nil
+}
+
+// halfDuration is half of d in microseconds, as tc reads it: exact, since
+// durations are whole microseconds and tc accepts a fraction.
+func halfDuration(d *types.Duration) string {
+	return strconv.FormatFloat(float64(d.ToNanoseconds())/2/1000, 'f', -1, 64) + "us"
 }
 
 // hasNetemLimits checks if any netem limits (latency, jitter, loss) are configured
