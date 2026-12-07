@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -95,10 +96,21 @@ func ParseRate(s string) (*Rate, error) {
 		return nil, fmt.Errorf("%w: negative rate not allowed", ErrInvalidRate)
 	}
 
-	return &Rate{
+	// tc gets the value in the configured unit, so a fraction would be dropped.
+	if value != math.Trunc(value) {
+		return nil, fmt.Errorf("%w: %s: use a whole number in a smaller unit", ErrInvalidRate, s)
+	}
+
+	rate := &Rate{
 		Value: uint64(value),
 		Unit:  matches[2],
-	}, nil
+	}
+	// A rate of 0 bytes per second means no limit.
+	if rate.Value > 0 && rate.ToBytes() == 0 {
+		return nil, fmt.Errorf("%w: %s is under 8bps, one byte per second", ErrInvalidRate, s)
+	}
+
+	return rate, nil
 }
 
 // ParseDuration parses a duration string like "20ms" into a Duration struct
