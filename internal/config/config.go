@@ -162,7 +162,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := c.Uplink.Validate(); err != nil {
-		return err
+		return fmt.Errorf("uplink config: %w", err)
 	}
 	if len(c.DockerContainers) == 0 && !c.Observation.CollectOnly && !c.Uplink.Enabled {
 		return errors.New("at least one docker container must be configured")

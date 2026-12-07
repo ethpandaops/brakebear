@@ -9,16 +9,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var (
-	rootHandleID  = netlink.MakeHandle(0xb0, 0)
-	parentClassID = netlink.MakeHandle(0xb0, 1)
-	otherClassID  = netlink.MakeHandle(0xb0, 0xff)
-	otherLeafID   = netlink.MakeHandle(0xaf, 0)
-	otherRateBits = uint64(100_000_000_000)
+const (
+	rootHandleID  uint32 = 0xb0 << 16
+	parentClassID uint32 = 0xb0<<16 | 1
+	otherClassID  uint32 = 0xb0<<16 | 0xff
+	otherLeafID   uint32 = 0xaf << 16
+	otherRateBits uint64 = 100_000_000_000
 )
 
-func clientClassID(i int) uint32 { return netlink.MakeHandle(0xb0, uint16(0x10+i)) }
-func clientLeafID(i int) uint32  { return netlink.MakeHandle(uint16(0xb1+i), 0) }
+func clientClassID(i int) uint32 { return 0xb0<<16 | uint32(0x10+i) } //nolint:gosec // i is below maxClients.
+func clientLeafID(i int) uint32  { return uint32(0xb1+i) << 16 }      //nolint:gosec // i is below maxClients.
 
 // tcState is what the kernel reports for one device.
 type tcState struct {
@@ -96,9 +96,8 @@ type wantClass struct{ parent, rate, ceil uint64 }
 // installs. An empty list means the tree is complete and has the configured
 // rates, leaves and filters.
 func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
-	var out []string
 	total := limit / 8
-	share := limit / uint64(clients) / 8
+	share := limit / uint64(clients) / 8 //nolint:gosec // clients is between 1 and maxClients.
 	wantClasses := map[uint32]wantClass{
 		parentClassID: {uint64(netlink.HANDLE_ROOT), total, total},
 		otherClassID:  {uint64(netlink.HANDLE_ROOT), otherRateBits / 8, otherRateBits / 8},
@@ -109,6 +108,15 @@ func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
 		wantQdiscs[clientLeafID(i)] = clientClassID(i)
 	}
 
+	out := st.classProblems(wantClasses)
+	out = append(out, st.qdiscProblems(wantQdiscs, limit, emu)...)
+	out = append(out, st.filterProblems(clients)...)
+	sort.Strings(out)
+	return out
+}
+
+func (st tcState) classProblems(want map[uint32]wantClass) []string {
+	var out []string
 	seen := map[uint32]bool{}
 	for _, c := range st.classes {
 		htb, ok := c.(*netlink.HtbClass)
@@ -116,40 +124,45 @@ func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
 			continue
 		}
 		h := htb.Handle
-		want, ok := wantClasses[h]
+		w, ok := want[h]
 		switch {
 		case !ok:
 			out = append(out, "unexpected class "+netlink.HandleStr(h))
-		case uint64(htb.Parent) != want.parent || htb.Rate != want.rate || htb.Ceil != want.ceil:
-			out = append(out, fmt.Sprintf("class %s has parent %s rate %d ceil %d bytes/s", netlink.HandleStr(h), netlink.HandleStr(htb.Parent), htb.Rate, htb.Ceil))
+		case uint64(htb.Parent) != w.parent || htb.Rate != w.rate || htb.Ceil != w.ceil:
+			out = append(out, fmt.Sprintf("class %s has parent %s rate %d ceil %d bytes/s",
+				netlink.HandleStr(h), netlink.HandleStr(htb.Parent), htb.Rate, htb.Ceil))
 		}
 		seen[h] = true
 	}
-	for h := range wantClasses {
+	for h := range want {
 		if !seen[h] {
 			out = append(out, "missing class "+netlink.HandleStr(h))
 		}
 	}
+	return out
+}
 
+func (st tcState) qdiscProblems(want map[uint32]uint32, limit uint64, emu *emulation) []string {
+	var out []string
 	found := map[uint32]bool{}
 	for _, q := range st.qdiscs {
 		a := q.Attrs()
 		if ingressQdisc(q) {
 			continue
 		}
-		parent, ok := wantQdiscs[a.Handle]
+		parent, ok := want[a.Handle]
 		if !ok || a.Parent != parent {
 			out = append(out, fmt.Sprintf("unexpected qdisc %s %s parent %s", q.Type(), netlink.HandleStr(a.Handle), netlink.HandleStr(a.Parent)))
 			continue
 		}
 		found[a.Handle] = true
-		switch {
-		case a.Handle == rootHandleID:
+		switch a.Handle {
+		case rootHandleID:
 			if htb, ok := q.(*netlink.Htb); !ok || htb.Defcls != 0xff {
 				out = append(out, "root is not htb b0: with default ff")
 			}
-		case a.Handle == otherLeafID:
-			if q.Type() != "fq_codel" {
+		case otherLeafID:
+			if q.Type() != kindFQCodel {
 				out = append(out, "unrelated-traffic leaf is "+q.Type())
 			}
 		default:
@@ -158,26 +171,24 @@ func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
 			}
 		}
 	}
-	for h := range wantQdiscs {
+	for h := range want {
 		if !found[h] {
 			out = append(out, "missing qdisc "+netlink.HandleStr(h))
 		}
 	}
+	return out
+}
 
+func (st tcState) filterProblems(clients int) []string {
+	var out []string
 	matched := map[uint32]bool{}
 	for _, f := range st.filters {
 		fw, ok := f.(*netlink.FwFilter)
 		if ok && fw.Handle == 0 && fw.ClassId == 0 {
 			continue
 		}
-		lane := -1
-		for i := range clients {
-			if ok && fw.ClassId == clientClassID(i) {
-				lane = i
-			}
-		}
-		a := f.Attrs()
-		if lane < 0 || a.Handle != clientMark(lane) || fw.Mask != markMask || a.Priority != 10 || a.Protocol != unix.ETH_P_ALL || matched[fw.ClassId] {
+		if !ok || !laneFilter(fw, clients) || matched[fw.ClassId] {
+			a := f.Attrs()
 			out = append(out, fmt.Sprintf("unexpected filter %s handle 0x%x prio %d protocol 0x%x", f.Type(), a.Handle, a.Priority, a.Protocol))
 			continue
 		}
@@ -188,14 +199,22 @@ func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
 			out = append(out, "missing filter for "+netlink.HandleStr(clientClassID(i)))
 		}
 	}
-	sort.Strings(out)
 	return out
+}
+
+func laneFilter(fw *netlink.FwFilter, clients int) bool {
+	for i := range clients {
+		if fw.ClassId == clientClassID(i) {
+			return fw.Handle == clientMark(i) && fw.Mask == markMask && fw.Priority == 10 && fw.Protocol == unix.ETH_P_ALL
+		}
+	}
+	return false
 }
 
 func leafProblem(q netlink.Qdisc, limit uint64, emu *emulation) string {
 	if emu == nil {
-		if q.Type() != "fq_codel" {
-			return "is " + q.Type() + ", want fq_codel"
+		if q.Type() != kindFQCodel {
+			return "is " + q.Type() + ", want " + kindFQCodel
 		}
 		return ""
 	}

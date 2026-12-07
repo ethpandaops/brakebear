@@ -50,6 +50,7 @@ func healthyTree(leaf func(i int) netlink.Qdisc) tcState {
 func fqLeaf(int) netlink.Qdisc { return &netlink.FqCodel{} }
 
 func TestOwnerTellsDefaultOursAndForeignApart(t *testing.T) {
+	t.Parallel()
 	defaultMQ := tcState{qdiscs: []netlink.Qdisc{
 		qd(&netlink.GenericQdisc{QdiscType: "mq"}, 0, netlink.HANDLE_ROOT),
 		qd(&netlink.FqCodel{}, 0, netlink.MakeHandle(0, 1)),
@@ -76,6 +77,7 @@ func TestOwnerTellsDefaultOursAndForeignApart(t *testing.T) {
 }
 
 func TestProblemsAcceptHealthyTreeAndCatchBehaviourDrift(t *testing.T) {
+	t.Parallel()
 	const gbit = 1_000_000_000
 	if p := healthyTree(fqLeaf).problems(gbit, 2, nil); len(p) != 0 {
 		t.Fatalf("healthy tree reported %v", p)
@@ -84,7 +86,10 @@ func TestProblemsAcceptHealthyTreeAndCatchBehaviourDrift(t *testing.T) {
 	ticks := netlink.TickInUsec()
 	netem := func(delay, jitter float64, loss float32) func(int) netlink.Qdisc {
 		return func(int) netlink.Qdisc {
-			return &netlink.Netem{Latency: uint32(delay * ticks), Jitter: uint32(jitter * ticks), Loss: netlink.Percentage2u32(loss), Limit: netemLimit(gbit, emu)}
+			return &netlink.Netem{
+				Latency: uint32(delay * ticks), Jitter: uint32(jitter * ticks),
+				Loss: netlink.Percentage2u32(loss), Limit: netemLimit(gbit, emu),
+			}
 		}
 	}
 	if p := healthyTree(netem(25000, 2500, 1)).problems(gbit, 2, emu); len(p) != 0 {
@@ -127,7 +132,8 @@ func TestProblemsAcceptHealthyTreeAndCatchBehaviourDrift(t *testing.T) {
 }
 
 func TestEmulationRejectsFractionalTimesAndCapsQueue(t *testing.T) {
-	for _, c := range []Config{{Latency: "0.5ms"}, {Latency: "10ms", Jitter: "1.5ms"}} {
+	t.Parallel()
+	for _, c := range []Config{{Latency: "0.5ms"}, {Latency: test10ms, Jitter: "1.5ms"}} {
 		if _, err := c.emulation(); err == nil {
 			t.Fatalf("accepted %+v", c)
 		}

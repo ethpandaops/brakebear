@@ -21,6 +21,16 @@ const (
 	otherLeaf   = "af:"
 	otherRate   = "100gbit"
 	otherBurst  = "131072"
+	kindFQCodel = "fq_codel"
+	tcAdd       = "add"
+	tcQdisc     = "qdisc"
+	argDev      = "dev"
+	argBurst    = "burst"
+	argParent   = "parent"
+	argHandle   = "handle"
+	argCburst   = "cburst"
+	dirUpload   = "upload"
+	dirDownload = "download"
 )
 
 type clientAddrs struct {
@@ -29,7 +39,7 @@ type clientAddrs struct {
 }
 
 func clientMark(i int) uint32 {
-	return uint32(i+1) << markShift
+	return uint32(i+1) << markShift //nolint:gosec // i is below maxClients.
 }
 
 func clientClass(i int) string {
@@ -54,29 +64,39 @@ func htbBurst(bits uint64) string {
 
 func treeCommands(dev string, limit *types.Rate, clients int, emu *emulation) [][]string {
 	total := limit.ToBytes() * 8
-	share := total / uint64(clients)
-	cmds := [][]string{
-		{"tc", "qdisc", "add", "dev", dev, "root", "handle", rootHandle, "htb", "default", "ff"},
-		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", parentClass, "htb", "rate", tcRate(total), "ceil", tcRate(total), "burst", htbBurst(total), "cburst", htbBurst(total)},
-		{"tc", "class", "add", "dev", dev, "parent", rootHandle, "classid", otherClass, "htb", "rate", otherRate, "ceil", otherRate, "burst", otherBurst, "cburst", otherBurst, "quantum", "60000"},
-		{"tc", "qdisc", "add", "dev", dev, "parent", otherClass, "handle", otherLeaf, "fq_codel"},
-	}
+	share := total / uint64(clients) //nolint:gosec // clients is between 1 and maxClients.
+	cmds := make([][]string, 0, 4+3*clients)
+	cmds = append(cmds,
+		[]string{"tc", tcQdisc, tcAdd, argDev, dev, "root", argHandle, rootHandle, "htb", "default", "ff"},
+		htbClass(dev, rootHandle, parentClass, tcRate(total), tcRate(total), htbBurst(total), htbBurst(total)),
+		append(htbClass(dev, rootHandle, otherClass, otherRate, otherRate, otherBurst, otherBurst), "quantum", "60000"),
+		[]string{"tc", tcQdisc, tcAdd, argDev, dev, argParent, otherClass, argHandle, otherLeaf, kindFQCodel},
+	)
 	for i := range clients {
 		cmds = append(cmds,
-			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(share), "ceil", tcRate(total), "burst", htbBurst(share), "cburst", htbBurst(total)},
-			append([]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i)}, leafQdisc(total, emu)...),
-			[]string{"tc", "filter", "add", "dev", dev, "parent", rootHandle, "protocol", "all", "prio", "10",
-				"handle", fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i)},
+			htbClass(dev, parentClass, clientClass(i), tcRate(share), tcRate(total), htbBurst(share), htbBurst(total)),
+			append([]string{"tc", tcQdisc, tcAdd, argDev, dev, argParent, clientClass(i), argHandle, clientLeaf(i)}, leafQdisc(total, emu)...),
+			[]string{
+				"tc", "filter", tcAdd, argDev, dev, argParent, rootHandle, "protocol", "all", "prio", "10",
+				argHandle, fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i),
+			},
 		)
 	}
 	return cmds
+}
+
+func htbClass(dev, parent, class, rate, ceil, burst, cburst string) []string {
+	return []string{
+		"tc", "class", tcAdd, argDev, dev, argParent, parent, "classid", class,
+		"htb", "rate", rate, "ceil", ceil, argBurst, burst, argCburst, cburst,
+	}
 }
 
 // leafQdisc is the queue at the end of a client lane: fq_codel, or netem when
 // latency, jitter or loss is configured.
 func leafQdisc(ceilBits uint64, emu *emulation) []string {
 	if emu == nil {
-		return []string{"fq_codel"}
+		return []string{kindFQCodel}
 	}
 	args := []string{"netem", "limit", strconv.FormatUint(uint64(netemLimit(ceilBits, emu)), 10)}
 	if emu.delay > 0 {
@@ -134,7 +154,7 @@ func restoreInput(rules [][]string) string {
 // tc series carry the direction, lane and client container they belong to.
 func TCLabels(cfg Config, devs Devices) map[string]map[string][]attribute.KeyValue {
 	out := map[string]map[string][]attribute.KeyValue{}
-	for dev, direction := range map[string]string{devs.Uplink: "upload", devs.Bridge: "download"} {
+	for dev, direction := range map[string]string{devs.Uplink: dirUpload, devs.Bridge: dirDownload} {
 		dir := attribute.String("brakebear.uplink.direction", direction)
 		labels := map[string][]attribute.KeyValue{
 			rootHandle:  {dir, attribute.String("brakebear.uplink.lane", "root")},

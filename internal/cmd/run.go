@@ -31,6 +31,34 @@ func init() { //nolint:gochecknoinits
 	rootCmd.AddCommand(runCmd)
 }
 
+func resolveUplink(ctx context.Context, cfg *config.Config) (uplink.Devices, error) {
+	if !cfg.Uplink.Enabled {
+		return uplink.Devices{}, nil
+	}
+	devices, err := uplink.ResolveDevices(ctx, cfg.Uplink)
+	if err != nil {
+		return uplink.Devices{}, fmt.Errorf("uplink devices: %w", err)
+	}
+	if cfg.Observation.Enabled {
+		cfg.Observation.HostInterfaces = append(cfg.Observation.HostInterfaces, devices.Uplink, devices.Bridge)
+		cfg.Observation.TCLabels = uplink.TCLabels(cfg.Uplink, devices)
+	}
+	return devices, nil
+}
+
+func startUplink(ctx context.Context, cancel context.CancelFunc, cfg uplink.Config, devices uplink.Devices) (func() error, error) {
+	controller, err := uplink.New(cfg, logrus.StandardLogger())
+	if err != nil {
+		return nil, fmt.Errorf("uplink config: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- controller.Run(ctx, devices)
+		cancel()
+	}()
+	return func() error { return <-done }, nil
+}
+
 // runBrakeBear is the main daemon logic
 func runBrakeBear(cmd *cobra.Command, args []string) (retErr error) {
 	logrus.Info("Starting BrakeBear daemon")
@@ -59,15 +87,9 @@ func runBrakeBear(cmd *cobra.Command, args []string) (retErr error) {
 	// Handle signals for graceful shutdown
 	go handleSignals(cancel)
 
-	var devices uplink.Devices
-	if cfg.Uplink.Enabled {
-		if devices, err = uplink.ResolveDevices(ctx, cfg.Uplink); err != nil {
-			return fmt.Errorf("uplink devices: %w", err)
-		}
-		if cfg.Observation.Enabled {
-			cfg.Observation.HostInterfaces = append(cfg.Observation.HostInterfaces, devices.Uplink, devices.Bridge)
-			cfg.Observation.TCLabels = uplink.TCLabels(cfg.Uplink, devices)
-		}
+	devices, err := resolveUplink(ctx, cfg)
+	if err != nil {
+		return err
 	}
 
 	// Collect-only returns before even constructing a shaping service: every
@@ -92,22 +114,33 @@ func runBrakeBear(cmd *cobra.Command, args []string) (retErr error) {
 	}
 
 	if cfg.Uplink.Enabled {
-		controller, err := uplink.New(cfg.Uplink, logrus.StandardLogger())
+		wait, err := startUplink(ctx, cancel, cfg.Uplink, devices)
 		if err != nil {
-			return fmt.Errorf("uplink config: %w", err)
+			return err
 		}
-		uplinkDone := make(chan error, 1)
-		go func() {
-			uplinkDone <- controller.Run(ctx, devices)
-			cancel()
-		}()
 		defer func() {
 			cancel()
-			if err := <-uplinkDone; err != nil && retErr == nil {
+			if err := wait(); err != nil && retErr == nil {
 				retErr = fmt.Errorf("uplink shaping: %w", err)
 			}
 		}()
 	}
+	return runContainers(ctx, cfg)
+}
+
+// handleSignals handles OS signals for graceful shutdown
+func handleSignals(cancel context.CancelFunc) {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	sig := <-sigCh
+	logrus.WithField("signal", sig.String()).Info("Received shutdown signal")
+
+	// Cancel the context to trigger graceful shutdown
+	cancel()
+}
+
+func runContainers(ctx context.Context, cfg *config.Config) error {
 	if len(cfg.DockerContainers) == 0 {
 		<-ctx.Done()
 		return nil
@@ -135,18 +168,7 @@ func runBrakeBear(cmd *cobra.Command, args []string) (retErr error) {
 		logrus.WithError(err).Error("Error during service shutdown")
 		return fmt.Errorf("failed to stop BrakeBear service: %w", err)
 	}
+
 	logrus.Info("BrakeBear daemon stopped gracefully")
 	return nil
-}
-
-// handleSignals handles OS signals for graceful shutdown
-func handleSignals(cancel context.CancelFunc) {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	sig := <-sigCh
-	logrus.WithField("signal", sig.String()).Info("Received shutdown signal")
-
-	// Cancel the context to trigger graceful shutdown
-	cancel()
 }

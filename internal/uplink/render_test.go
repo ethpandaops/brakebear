@@ -7,9 +7,30 @@ import (
 	"github.com/ethpandaops/brakebear/internal/types"
 )
 
+const (
+	testBridge  = "br-abc"
+	testBeacon  = "beacon"
+	testExec    = "execution"
+	testUplink  = "eth0"
+	testNetwork = "shared"
+	labelClient = "brakebear.uplink.client"
+	labelDir    = "brakebear.uplink.direction"
+	test10ms    = "10ms"
+)
+
+func joinCommands(cmds [][]string) string {
+	var b strings.Builder
+	for _, c := range cmds {
+		b.WriteString(strings.Join(c, " "))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 func TestRestoreInputMarksOnlyUplinkPathsPerClient(t *testing.T) {
+	t.Parallel()
 	addrs := []clientAddrs{{IPv4: "172.18.0.2", IPv6: "2604:a880::b"}, {}, {IPv4: "172.18.0.4"}}
-	devs := Devices{Uplink: "eth0", Bridge: "br-abc"}
+	devs := Devices{Uplink: testUplink, Bridge: testBridge}
 
 	v4 := restoreInput(markRules(devs, addrs, false))
 	for _, want := range []string{
@@ -32,6 +53,7 @@ func TestRestoreInputMarksOnlyUplinkPathsPerClient(t *testing.T) {
 }
 
 func TestHTBBurstCoversGSOAndScalesWithRate(t *testing.T) {
+	t.Parallel()
 	for bits, want := range map[uint64]string{20_000_000: "131072", 1_000_000_000: "131072", 10_000_000_000: "1250000"} {
 		if got := htbBurst(bits); got != want {
 			t.Fatalf("htbBurst(%d) = %s, want %s", bits, got, want)
@@ -40,21 +62,23 @@ func TestHTBBurstCoversGSOAndScalesWithRate(t *testing.T) {
 }
 
 func TestTreeSplitsGbitRateWithoutOvercommitting(t *testing.T) {
+	t.Parallel()
 	limit, err := types.ParseRate("1Gbps")
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := ""
-	for _, c := range treeCommands("eth0", limit, 2, nil) {
-		all += strings.Join(c, " ") + "\n"
-	}
+	all := joinCommands(treeCommands(testUplink, limit, 2, nil))
 	if !strings.Contains(all, "classid b0:10 htb rate 500000000bit ceil 1000000000bit") {
 		t.Fatalf("client lanes must split 1Gbps into two 500Mbit guarantees:\n%s", all)
 	}
 }
 
 func TestValidateRejectsTruncatedAndStarvedRates(t *testing.T) {
-	base := Config{Enabled: true, Network: "shared", UploadRate: "50Mbps", DownloadRate: "100Mbps", Clients: []Client{{Name: "beacon"}, {Name: "execution"}}}
+	t.Parallel()
+	base := Config{
+		Enabled: true, Network: testNetwork, UploadRate: "50Mbps", DownloadRate: "100Mbps",
+		Clients: []Client{{Name: testBeacon}, {Name: testExec}},
+	}
 	if err := base.Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
@@ -68,16 +92,12 @@ func TestValidateRejectsTruncatedAndStarvedRates(t *testing.T) {
 }
 
 func TestTreeCommandsShareOneParentLimit(t *testing.T) {
+	t.Parallel()
 	limit, err := types.ParseRate("50Mbps")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmds := treeCommands("eth0", limit, 2, nil)
-	var joined []string
-	for _, c := range cmds {
-		joined = append(joined, strings.Join(c, " "))
-	}
-	all := strings.Join(joined, "\n")
+	all := joinCommands(treeCommands(testUplink, limit, 2, nil))
 	for _, want := range []string{
 		"tc class add dev eth0 parent b0: classid b0:1 htb rate 50000000bit ceil 50000000bit burst 131072 cburst 131072",
 		"tc class add dev eth0 parent b0:1 classid b0:10 htb rate 25000000bit ceil 50000000bit burst 131072 cburst 131072",
@@ -92,8 +112,9 @@ func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 }
 
 func TestTCLabelsNameLanesPerDirection(t *testing.T) {
-	cfg := Config{Clients: []Client{{Name: "beacon"}, {Name: "execution"}}}
-	labels := TCLabels(cfg, Devices{Uplink: "eth0", Bridge: "br-abc"})
+	t.Parallel()
+	cfg := Config{Clients: []Client{{Name: testBeacon}, {Name: testExec}}}
+	labels := TCLabels(cfg, Devices{Uplink: testUplink, Bridge: testBridge})
 	get := func(dev, handle, key string) string {
 		for _, kv := range labels[dev][handle] {
 			if string(kv.Key) == key {
@@ -103,14 +124,14 @@ func TestTCLabelsNameLanesPerDirection(t *testing.T) {
 		return ""
 	}
 	for _, c := range []struct{ dev, handle, key, want string }{
-		{"eth0", "b0:11", "brakebear.uplink.client", "execution"},
-		{"eth0", "b2:", "brakebear.uplink.client", "execution"},
-		{"eth0", "b0:10", "brakebear.uplink.direction", "upload"},
-		{"br-abc", "b0:10", "brakebear.uplink.direction", "download"},
-		{"br-abc", "b1:", "brakebear.uplink.client", "beacon"},
-		{"br-abc", "b0:1", "brakebear.uplink.lane", "shared"},
-		{"br-abc", "af:", "brakebear.uplink.lane", "other"},
-		{"br-abc", "b0:ff", "brakebear.uplink.client", ""},
+		{testUplink, "b0:11", labelClient, testExec},
+		{testUplink, "b2:", labelClient, testExec},
+		{testUplink, "b0:10", labelDir, "upload"},
+		{testBridge, "b0:10", labelDir, "download"},
+		{testBridge, "b1:", labelClient, testBeacon},
+		{testBridge, "b0:1", "brakebear.uplink.lane", "shared"},
+		{testBridge, "af:", "brakebear.uplink.lane", "other"},
+		{testBridge, "b0:ff", labelClient, ""},
 	} {
 		if got := get(c.dev, c.handle, c.key); got != c.want {
 			t.Fatalf("%s %s %s = %q, want %q", c.dev, c.handle, c.key, got, c.want)
@@ -119,8 +140,11 @@ func TestTCLabelsNameLanesPerDirection(t *testing.T) {
 }
 
 func TestEmulationSplitsRoundTripAndSizesNetemQueue(t *testing.T) {
-	cfg := Config{Enabled: true, Network: "shared", UploadRate: "50Mbps", DownloadRate: "100Mbps",
-		Clients: []Client{{Name: "beacon"}, {Name: "execution"}}, Latency: "100ms", Jitter: "10ms", Loss: "0.5%"}
+	t.Parallel()
+	cfg := Config{
+		Enabled: true, Network: testNetwork, UploadRate: "50Mbps", DownloadRate: "100Mbps",
+		Clients: []Client{{Name: testBeacon}, {Name: testExec}}, Latency: "100ms", Jitter: test10ms, Loss: "0.5%",
+	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -129,10 +153,7 @@ func TestEmulationSplitsRoundTripAndSizesNetemQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	limit, _ := types.ParseRate("1Gbps")
-	all := ""
-	for _, c := range treeCommands("eth0", limit, 2, emu) {
-		all += strings.Join(c, " ") + "\n"
-	}
+	all := joinCommands(treeCommands(testUplink, limit, 2, emu))
 	for _, want := range []string{
 		"parent b0:10 handle b1: netem limit 9166 delay 50000us 5000us loss 0.5%",
 		"parent b0:11 handle b2: netem limit 9166 delay 50000us 5000us loss 0.5%",
@@ -146,7 +167,7 @@ func TestEmulationSplitsRoundTripAndSizesNetemQueue(t *testing.T) {
 	if got := strings.Join(leafQdisc(1_000_000_000, none), " "); got != "fq_codel" {
 		t.Fatalf("leaf without emulation = %q", got)
 	}
-	for _, bad := range []Config{{Jitter: "5ms"}, {Latency: "10ms", Jitter: "20ms"}, {Loss: "150%"}} {
+	for _, bad := range []Config{{Jitter: "5ms"}, {Latency: test10ms, Jitter: "20ms"}, {Loss: "150%"}} {
 		if _, err := bad.emulation(); err == nil {
 			t.Fatalf("accepted %+v", bad)
 		}

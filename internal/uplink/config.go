@@ -83,7 +83,7 @@ type emulation struct {
 
 func (c *Config) emulation() (*emulation, error) {
 	if c.Latency == "" && c.Jitter == "" && c.Loss == "" {
-		return nil, nil
+		return nil, nil //nolint:nilnil // No latency, jitter or loss configured.
 	}
 	e := &emulation{}
 	for name, v := range map[string]string{"uplink.latency": c.Latency, "uplink.jitter": c.Jitter} {
@@ -96,7 +96,7 @@ func (c *Config) emulation() (*emulation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("uplink.latency: %w", err)
 		}
-		e.delay = time.Duration(d.ToNanoseconds() / 2)
+		e.delay = time.Duration(d.ToNanoseconds() / 2) //nolint:gosec // Parsed durations are far below MaxInt64.
 	}
 	if c.Jitter != "" {
 		if c.Latency == "" {
@@ -106,7 +106,7 @@ func (c *Config) emulation() (*emulation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("uplink.jitter: %w", err)
 		}
-		e.jitter = time.Duration(d.ToNanoseconds() / 2)
+		e.jitter = time.Duration(d.ToNanoseconds() / 2) //nolint:gosec // Parsed durations are far below MaxInt64.
 		if e.jitter > e.delay {
 			return nil, errors.New("uplink.jitter must not exceed uplink.latency")
 		}
@@ -127,9 +127,9 @@ func validRate(s string, clients int) error {
 	}
 	r, err := types.ParseRate(s)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse rate: %w", err)
 	}
-	if r.ToBytes()*8/uint64(clients) < 8000 {
+	if r.ToBytes()*8/uint64(clients) < 8000 { //nolint:gosec // clients is between 1 and maxClients.
 		return fmt.Errorf("%q leaves each of %d clients under 8kbit", s, clients)
 	}
 	return nil

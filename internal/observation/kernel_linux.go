@@ -237,7 +237,9 @@ func (r *kernelReader) Read(deadline time.Time) ([]kernelObject, error) {
 
 // Flow-queueing qdiscs dump each active flow as a pseudo-class that appears and
 // disappears with traffic; tracking them would invalidate the reader constantly.
-var flowQueueClass = map[string]bool{"fq_codel": true, "fq_pie": true, "fq": true, "cake": true, "sfq": true} //nolint:gochecknoglobals // Immutable kernel vocabulary.
+//
+//nolint:gochecknoglobals // Immutable kernel vocabulary.
+var flowQueueClass = map[string]bool{"fq_codel": true, "fq_pie": true, "fq": true, "cake": true, "sfq": true}
 
 func attributes(b []byte) (map[uint16][]byte, error) {
 	result := map[uint16][]byte{}

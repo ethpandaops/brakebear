@@ -24,6 +24,7 @@ const (
 	commandTimeout   = 10 * time.Second
 	reconcileTimeout = 30 * time.Second
 	cleanupTimeout   = 20 * time.Second
+	logDevice        = "device"
 	retryDelay       = 2 * time.Second
 	debounce         = 200 * time.Millisecond
 )
@@ -81,7 +82,7 @@ func ResolveDevices(ctx context.Context, cfg Config) (Devices, error) {
 	if err != nil {
 		return Devices{}, fmt.Errorf("docker client: %w", err)
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
 	defer cancel()
 	return resolveDevices(ctx, cli, cfg)
@@ -125,12 +126,12 @@ func (c *Controller) Run(ctx context.Context, devs Devices) (retErr error) {
 		return fmt.Errorf("docker client: %w", err)
 	}
 	c.cli = cli
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	c.devs = devs
 	c.tables = detectTables(ctx)
 	defer func() {
-		if err := c.cleanup(); err != nil {
+		if err := c.cleanup(ctx); err != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("uplink cleanup: %w", err))
 		}
 	}()
@@ -267,22 +268,22 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 		if c.installed[dev] {
 			reason = "drifted"
 		}
-		c.log.WithFields(logrus.Fields{"device": dev, "problems": problems}).Warn("Replacing an uplink tree that " + reason)
+		c.log.WithFields(logrus.Fields{logDevice: dev, "problems": problems}).Warn("Replacing an uplink tree that " + reason)
 		if err := c.removeTree(ctx, dev); err != nil {
 			return err
 		}
 	}
-	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(bits)}).Info("Installing uplink tree")
+	c.log.WithFields(logrus.Fields{logDevice: dev, "limit": tcRate(bits)}).Info("Installing uplink tree")
 	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients), c.emu) {
 		if _, err := run(ctx, nil, cmd...); err != nil {
 			if strings.Contains(strings.Join(cmd, " "), "root handle "+rootHandle) {
 				return fmt.Errorf("install tree on %s: %w", dev, err)
 			}
-			return errors.Join(fmt.Errorf("install tree on %s: %w", dev, err), c.removeTree(context.Background(), dev))
+			return errors.Join(fmt.Errorf("install tree on %s: %w", dev, err), c.removeTree(context.WithoutCancel(ctx), dev))
 		}
 	}
 	for i, cl := range c.cfg.Clients {
-		c.log.WithFields(logrus.Fields{"device": dev, "class": clientClass(i), "client": cl.Name}).Info("Client lane")
+		c.log.WithFields(logrus.Fields{logDevice: dev, "class": clientClass(i), "client": cl.Name}).Info("Client lane")
 	}
 	c.installed[dev] = true
 	return nil
@@ -365,8 +366,8 @@ func (c *Controller) removeTree(ctx context.Context, dev string) error {
 }
 
 // cleanup removes only what this run installed, and verifies it is gone.
-func (c *Controller) cleanup() error {
-	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+func (c *Controller) cleanup(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	var errs []error
 	touched := false
@@ -450,7 +451,7 @@ func defaultRouteInterface(ctx context.Context) (string, error) {
 func run(ctx context.Context, stdin []byte, cmd ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	ex := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
+	ex := exec.CommandContext(ctx, cmd[0], cmd[1:]...) //nolint:gosec // Callers pass fixed tc and iptables binaries.
 	if stdin != nil {
 		ex.Stdin = bytes.NewReader(stdin)
 	}
