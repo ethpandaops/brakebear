@@ -597,6 +597,32 @@ func validateExclusionsConfig(exclusions *ExclusionsConfig) error {
 
 	// Private networks is just a boolean, no validation needed beyond type checking
 
+	return validateExclusionFilterCount(exclusions)
+}
+
+// validateExclusionFilterCount rejects exclusions that need more tc filters
+// than an interface has priorities for: every range takes one filter and
+// every port two (IPv4 and IPv6). DNS names and Docker networks add ranges at
+// runtime; those are checked when the filters are built.
+func validateExclusionFilterCount(exclusions *ExclusionsConfig) error {
+	filters := 0
+	if exclusions.PrivateNetworks != nil && *exclusions.PrivateNetworks {
+		filters += len(types.GetDefaultPrivateRanges())
+	}
+	if exclusions.CIDR != nil {
+		filters += len(exclusions.CIDR.Ranges)
+	}
+	if exclusions.Ports != nil {
+		specs, err := types.ParsePortConfig(&types.PortConfig{TCP: exclusions.Ports.TCP, UDP: exclusions.Ports.UDP})
+		if err != nil {
+			return fmt.Errorf("ports: %w", err)
+		}
+		filters += 2 * len(specs)
+	}
+	if filters > types.MaxExclusionFilters {
+		return fmt.Errorf("exclusions need %d tc filters (one per range, two per port), at most %d fit: exclude fewer ports or ranges",
+			filters, types.MaxExclusionFilters)
+	}
 	return nil
 }
 

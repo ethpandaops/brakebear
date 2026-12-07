@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+const (
+	// MaxFilterPriority is the largest tc filter priority (a 16-bit value).
+	MaxFilterPriority = 65535
+	// MaxExclusionFilters is how many exclusion filters fit on one interface:
+	// each takes its own priority, and two are left for the catch-all filters.
+	MaxExclusionFilters = MaxFilterPriority - 2
+)
+
 // ExcludeNetwork represents a network exclusion configuration
 type ExcludeNetwork struct {
 	Type                string
