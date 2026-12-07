@@ -26,6 +26,9 @@ type Service interface {
 	Stop() error
 }
 
+// cidrExclusion is the exclusion type that resolved DNS names and Docker networks are added as.
+const cidrExclusion = "cidr"
+
 // service implements the Service interface and orchestrates all BrakeBear components
 type service struct {
 	config           *config.Config
@@ -552,13 +555,14 @@ func (s *service) processContainer(ctx context.Context, cfg config.ContainerConf
 	return nil
 }
 
-// resolveDNSExclusions resolves DNS hostnames and updates exclusion networks with resolved IPs
+// resolveDNSExclusions resolves DNS hostnames and adds the resolved IPs as CIDR exclusions.
+// The DNS exclusions stay, so their hostnames keep being re-resolved.
 func (s *service) resolveDNSExclusions(ctx context.Context, limits *types.NetworkLimits) error {
 	if limits == nil || len(limits.ExcludeNetworks) == 0 {
 		return nil
 	}
 
-	for i, exclude := range limits.ExcludeNetworks {
+	for _, exclude := range limits.ExcludeNetworks {
 		if exclude.Type == "dns" && exclude.DNSConfig != nil {
 			s.log.WithFields(logrus.Fields{
 				"hostnames": exclude.DNSConfig.Names,
@@ -569,53 +573,53 @@ func (s *service) resolveDNSExclusions(ctx context.Context, limits *types.Networ
 				return fmt.Errorf("failed to resolve DNS hostnames: %w", err)
 			}
 
-			if len(ips) > 0 {
-				// Convert all resolved IPs to CIDR ranges (both IPv4 and IPv6)
-				var cidrs []string
-				for _, ip := range ips {
-					parsedIP := net.ParseIP(ip)
-					if parsedIP == nil {
-						continue
-					}
-					// Process both IPv4 and IPv6 addresses
-					var cidr string
-					if parsedIP.To4() != nil {
-						cidr = ip + "/32" // IPv4 host
-					} else {
-						cidr = ip + "/128" // IPv6 host
-					}
-					if cidr != "" {
-						cidrs = append(cidrs, cidr)
-					}
+			// Convert all resolved IPs to CIDR ranges (both IPv4 and IPv6). The CIDR
+			// exclusion is added even when nothing resolved, so that re-resolution
+			// has one to add the IPs to.
+			var cidrs []string
+			for _, ip := range ips {
+				parsedIP := net.ParseIP(ip)
+				if parsedIP == nil {
+					continue
 				}
-
-				// Convert DNS exclusion to CIDR exclusion with resolved IPs
-				limits.ExcludeNetworks[i] = types.ExcludeNetwork{
-					Type: "cidr",
-					CIDRConfig: &types.CIDRConfig{
-						Ranges: cidrs,
-					},
+				// Process both IPv4 and IPv6 addresses
+				var cidr string
+				if parsedIP.To4() != nil {
+					cidr = ip + "/32" // IPv4 host
+				} else {
+					cidr = ip + "/128" // IPv6 host
 				}
-
-				s.log.WithFields(logrus.Fields{
-					"hostnames":    exclude.DNSConfig.Names,
-					"resolved_ips": ips,
-					"cidrs":        cidrs,
-				}).Info("DNS hostnames resolved and converted to CIDR exclusions")
+				if cidr != "" {
+					cidrs = append(cidrs, cidr)
+				}
 			}
+
+			limits.ExcludeNetworks = append(limits.ExcludeNetworks, types.ExcludeNetwork{
+				Type: cidrExclusion,
+				CIDRConfig: &types.CIDRConfig{
+					Ranges: cidrs,
+				},
+			})
+
+			s.log.WithFields(logrus.Fields{
+				"hostnames":    exclude.DNSConfig.Names,
+				"resolved_ips": ips,
+				"cidrs":        cidrs,
+			}).Info("DNS hostnames resolved and added as CIDR exclusions")
 		}
 	}
 
 	return nil
 }
 
-// resolveDockerNetworkExclusions resolves Docker network exclusions and updates exclusion networks with discovered CIDRs
+// resolveDockerNetworkExclusions resolves Docker network exclusions and adds the discovered CIDRs as CIDR exclusions.
+// The Docker network exclusions stay, so network events keep refreshing them.
 func (s *service) resolveDockerNetworkExclusions(ctx context.Context, limits *types.NetworkLimits) error {
 	if limits == nil || len(limits.ExcludeNetworks) == 0 {
 		return nil
 	}
 
-	for i, exclude := range limits.ExcludeNetworks {
+	for _, exclude := range limits.ExcludeNetworks {
 		if exclude.Type == "docker-networks" && exclude.DockerNetworkConfig != nil {
 			s.log.WithFields(logrus.Fields{
 				"network_names": exclude.DockerNetworkConfig.Names,
@@ -627,18 +631,17 @@ func (s *service) resolveDockerNetworkExclusions(ctx context.Context, limits *ty
 			}
 
 			if len(cidrs) > 0 {
-				// Convert Docker network exclusion to CIDR exclusion with discovered CIDRs
-				limits.ExcludeNetworks[i] = types.ExcludeNetwork{
-					Type: "cidr",
+				limits.ExcludeNetworks = append(limits.ExcludeNetworks, types.ExcludeNetwork{
+					Type: cidrExclusion,
 					CIDRConfig: &types.CIDRConfig{
 						Ranges: cidrs,
 					},
-				}
+				})
 
 				s.log.WithFields(logrus.Fields{
 					"network_names":    exclude.DockerNetworkConfig.Names,
 					"discovered_cidrs": cidrs,
-				}).Info("Docker networks discovered and converted to CIDR exclusions")
+				}).Info("Docker networks discovered and added as CIDR exclusions")
 			} else {
 				s.log.WithFields(logrus.Fields{
 					"network_names": exclude.DockerNetworkConfig.Names,
@@ -666,9 +669,11 @@ func (s *service) startDNSResolutionForContainer(ctx context.Context, limits *ty
 			// Create DNS change callback
 			callback := s.createDNSChangeCallback()
 
-			// Start periodic resolution with callback
+			// Start periodic resolution with callback. The job outlives ctx, which
+			// times out with the call that applies the limits; the resolver stops
+			// it when it is replaced or the resolver stops.
 			s.dnsResolver.StartPeriodicResolutionWithCallback(
-				ctx,
+				context.WithoutCancel(ctx),
 				exclude.DNSConfig.Names,
 				exclude.DNSConfig.CheckInterval,
 				callback,
