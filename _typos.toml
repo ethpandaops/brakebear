@@ -1,6 +1,10 @@
 [default]
 extend-ignore-re = []
 
+[default.extend-words]
+# Linux netlink attribute names such as TCA_HTB_PARMS and TCA_MIRRED_PARMS.
+PARMS = "PARMS"
+
 [files]
 extend-exclude = [
   "go.mod",
