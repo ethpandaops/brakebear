@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +35,7 @@ const (
 	readTimeout        = 100 * time.Millisecond
 	clockStepTolerance = time.Millisecond
 	maxPendingPoints   = 100_000
-	maxExportPoints    = 10_000
+	maxExportPoints    = 1_000
 )
 
 type retryConfig struct {
@@ -91,8 +93,24 @@ type retainingExporter struct {
 
 func (e retainingExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
 	err := e.Exporter.Export(ctx, rm)
-	e.runner.exported(ctx, err == nil)
+	e.runner.exported(ctx, !requestFailed(err))
 	return err //nolint:wrapcheck // The SDK reports the exporter's own error.
+}
+
+func requestFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return slices.ContainsFunc(joined.Unwrap(), requestFailed)
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return requestFailed(inner)
+	}
+	// The OTLP exporters report a request the receiver partly admitted as their
+	// internal PartialSuccess error type, which errors.As cannot name.
+	t := reflect.TypeOf(err)
+	return t.Name() != "PartialSuccess" || !strings.HasPrefix(t.PkgPath(), "go.opentelemetry.io/otel/exporters/otlp/")
 }
 
 func Start(ctx context.Context, cfg Config, log logrus.FieldLogger) (*Runner, error) {
@@ -192,29 +210,31 @@ func newHealth(ctx context.Context, m metric.Meter) health {
 	return h
 }
 
+// version is the source revision the binary was built from, set with
+// -ldflags "-X github.com/ethpandaops/brakebear/internal/observation.version=<sha>".
+var version string
+
+const unknownVersion = "unknown"
+
 func buildVersion() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return ""
+	if version != "" {
+		return version
 	}
-	for _, s := range info.Settings {
-		if s.Key == "vcs.revision" {
-			return s.Value
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && s.Value != "" {
+				return s.Value
+			}
 		}
 	}
-	if info.Main.Version != "(devel)" {
-		return info.Main.Version
-	}
-	return ""
+	return unknownVersion
 }
 
 func newResource(ctx context.Context) (*resource.Resource, error) {
 	attrs := []attribute.KeyValue{
 		attribute.String("service.name", "brakebear"),
 		attribute.String("service.instance.id", uuid.NewString()),
-	}
-	if v := buildVersion(); v != "" {
-		attrs = append(attrs, attribute.String("service.version", v))
+		attribute.String("service.version", buildVersion()),
 	}
 	if id := bootID(); id != "" {
 		attrs = append(attrs, attribute.String("host.boot.id", id))

@@ -4,8 +4,10 @@
 package observation
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,9 +21,11 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink/nl"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -106,6 +110,67 @@ func TestSlowReceiverDoesNotStallSampling(t *testing.T) {
 	}
 	if skipped != 0 {
 		t.Fatalf("skipped=%d", skipped)
+	}
+}
+
+type partialReceiver struct {
+	collectorpb.UnimplementedMetricsServiceServer
+
+	mu      sync.Mutex
+	sources []int64
+}
+
+func (p *partialReceiver) Export(_ context.Context, req *collectorpb.ExportMetricsServiceRequest) (*collectorpb.ExportMetricsServiceResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, rm := range req.GetResourceMetrics() {
+		for _, sm := range rm.GetScopeMetrics() {
+			for _, m := range sm.GetMetrics() {
+				if m.GetName() == "brakebear.observer.sources" {
+					for _, dp := range m.GetGauge().GetDataPoints() {
+						p.sources = append(p.sources, dp.GetAsInt())
+					}
+				}
+			}
+		}
+	}
+	return &collectorpb.ExportMetricsServiceResponse{
+		PartialSuccess: &collectorpb.ExportMetricsPartialSuccess{RejectedDataPoints: 1, ErrorMessage: "queue full"},
+	}, nil
+}
+
+func TestPartialSuccessIsNotResent(t *testing.T) {
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver := &partialReceiver{}
+	server := grpc.NewServer()
+	collectorpb.RegisterMetricsServiceServer(server, receiver)
+	go func() { _ = server.Serve(lis) }()
+	defer server.Stop()
+	exporter, err := otlpmetricgrpc.New(t.Context(), otlpmetricgrpc.WithEndpoint(lis.Addr().String()), otlpmetricgrpc.WithInsecure(),
+		otlpmetricgrpc.WithRetry(otlpmetricgrpc.RetryConfig{Enabled: false}), otlpmetricgrpc.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRunner(Config{}, logrus.New())
+	reader := sdkmetric.NewPeriodicReader(retainingExporter{Exporter: exporter, runner: r}, sdkmetric.WithProducer(r), sdkmetric.WithInterval(time.Hour))
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer func() { _ = provider.Shutdown(context.Background()) }()
+	r.health = newHealth(t.Context(), provider.Meter(scopeName))
+	b := newBatch(time.Unix(1, 0), time.Unix(0, 0))
+	b.gaugeInt("brakebear.observer.sources", "{source}", 7, *attribute.EmptySet())
+	b.points = 1
+	r.enqueue(t.Context(), b)
+	if err := provider.ForceFlush(t.Context()); err == nil {
+		t.Fatal("the exporter did not report the partial success")
+	}
+	_ = provider.ForceFlush(t.Context())
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	if !slices.Equal(receiver.sources, []int64{7}) {
+		t.Fatalf("receiver got %v, want the partly admitted collection exactly once", receiver.sources)
 	}
 }
 
