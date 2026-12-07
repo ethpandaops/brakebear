@@ -85,9 +85,16 @@ func ValidateCIDRRange(cidr string) error {
 		return errors.New("CIDR range cannot be empty")
 	}
 
-	_, err := ParseCIDR(cidr)
+	ipNet, err := ParseCIDR(cidr)
 	if err != nil {
 		return fmt.Errorf("invalid CIDR format '%s': %w (examples: IPv4: 192.168.1.0/24, 10.0.0.0/8; IPv6: 2001:db8::/32, fc00::/7)", cidr, err)
+	}
+
+	// An IPv4-mapped IPv6 range such as ::ffff:10.0.0.0/104 means IPv4
+	// addresses, but tc's IPv4 "match ip" does not accept it in that form.
+	if len(ipNet.IP) == net.IPv6len && ipNet.IP.To4() != nil {
+		ones, _ := ipNet.Mask.Size()
+		return fmt.Errorf("IPv4-mapped IPv6 range '%s': use the IPv4 range %s/%d", cidr, ipNet.IP.To4(), ones-8*(net.IPv6len-net.IPv4len))
 	}
 
 	return nil

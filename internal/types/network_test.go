@@ -58,6 +58,9 @@ func getValidateCIDRRangeTestCases() []struct {
 		{"invalid IPv6 format", "2001:db8::1/", true, "invalid CIDR format"},
 		{"IPv4 prefix too large", "192.168.1.0/33", true, "invalid CIDR format"},
 		{"IPv6 prefix too large", "2001:db8::/129", true, "invalid CIDR format"},
+		{"IPv4-mapped IPv6", "::ffff:10.0.0.0/104", true, "use the IPv4 range 10.0.0.0/8"},
+		{"IPv4-mapped IPv6 host", "::ffff:192.0.2.1/128", true, "use the IPv4 range 192.0.2.1/32"},
+		{"IPv6 above the IPv4-mapped range", "::ffff:0:0/95", false, ""},
 	}
 }
 
