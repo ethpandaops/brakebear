@@ -561,6 +561,9 @@ func (c *ContainerConfig) validateDurationParams() error {
 	}
 
 	if c.Jitter != "" {
+		if c.Latency == "" {
+			return errors.New("jitter needs latency")
+		}
 		if _, err := types.ParseDuration(c.Jitter); err != nil {
 			return fmt.Errorf("invalid jitter: %w", err)
 		}

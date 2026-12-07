@@ -67,7 +67,7 @@ Or build it from the source code:
 
 ### Network Emulation
 - `latency`: Base latency (e.g., `50ms`, `100ms`)
-- `jitter`: Latency variation (e.g., `10ms`, `20ms`)
+- `jitter`: Latency variation (e.g., `10ms`, `20ms`); needs `latency`
 - `loss`: Packet loss percentage (e.g., `0.1%`, `5%`)
 
 ### Network Exclusions

@@ -58,3 +58,16 @@ docker_containers:
 		t.Errorf("container without labels got %v", cfg.DockerContainers[0].Labels)
 	}
 }
+
+func TestValidateRejectsJitterWithoutLatency(t *testing.T) {
+	t.Parallel()
+	c := validContainer()
+	c.Jitter = "10ms"
+	if err := validateContainer(c); err == nil || !strings.Contains(err.Error(), "jitter needs latency") {
+		t.Fatalf("jitter without latency: got %v, want an error", err)
+	}
+	c.Latency = "50ms"
+	if err := validateContainer(c); err != nil {
+		t.Fatalf("jitter with latency rejected: %v", err)
+	}
+}
