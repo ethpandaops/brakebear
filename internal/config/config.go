@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethpandaops/brakebear/internal/observation"
 	"github.com/ethpandaops/brakebear/internal/types"
+	"github.com/ethpandaops/brakebear/internal/uplink"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 )
@@ -20,6 +21,8 @@ type Config struct {
 	LogLevel string `mapstructure:"log_level"`
 	// DockerContainers contains the list of container configurations
 	DockerContainers []ContainerConfig `mapstructure:"docker_containers"`
+	// Uplink shapes listed containers through one shared limit at the host uplink
+	Uplink uplink.Config `mapstructure:"uplink"`
 }
 
 // ContainerConfig represents the configuration for a single Docker container
@@ -158,8 +161,27 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("observation config: %w", err)
 		}
 	}
-	if len(c.DockerContainers) == 0 && !c.Observation.CollectOnly {
+	if err := c.Uplink.Validate(); err != nil {
+		return fmt.Errorf("uplink config: %w", err)
+	}
+	if len(c.DockerContainers) == 0 && !c.Observation.CollectOnly && !c.Uplink.Enabled {
 		return errors.New("at least one docker container must be configured")
+	}
+	if c.Uplink.Enabled && c.Observation.CollectOnly {
+		return errors.New("uplink shaping cannot run in collect_only mode")
+	}
+	if c.Uplink.Enabled && c.Observation.Enabled && c.Observation.HostNamespace == "" {
+		return errors.New("observing uplink shaping needs observation.host_namespace (for example /proc/1/ns/net)")
+	}
+	for _, cl := range c.Uplink.Clients {
+		if !c.Uplink.Enabled {
+			break
+		}
+		for _, dc := range c.DockerContainers {
+			if dc.Name == cl.Name {
+				return fmt.Errorf("container %s is listed in both docker_containers and uplink.clients", cl.Name)
+			}
+		}
 	}
 
 	// Track container identifiers to check for duplicates

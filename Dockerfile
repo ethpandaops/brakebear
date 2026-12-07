@@ -25,13 +25,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     cmd/brakebear/main.go
 
 # Final stage
-FROM alpine:3.18
+FROM alpine:3.22
 
 # Install runtime dependencies
 RUN apk add --no-cache \
     ca-certificates \
     iproute2 \
     iptables \
+    iptables-legacy \
     docker-cli \
     tzdata \
     && rm -rf /var/cache/apk/*

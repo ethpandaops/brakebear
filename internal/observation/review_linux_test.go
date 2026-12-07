@@ -654,3 +654,25 @@ func TestSlowClockReadsAreNotSteps(t *testing.T) {
 		t.Fatalf("clock steps=%d", got)
 	}
 }
+
+func TestHostTCLabelsReachClassSeriesOnlyOnHost(t *testing.T) {
+	lane := []attribute.KeyValue{attribute.String("brakebear.uplink.client", "beacon")}
+	labels := map[string]map[string][]attribute.KeyValue{"eth0": {"1:1": lane}}
+	objects := []kernelObject{linkObject(1), classObject(5)}
+
+	for _, host := range []bool{true, false} {
+		s := &snapshot{infoDue: true, tcLabels: labels}
+		nr := &namespaceReader{id: "ns", reader: &fakeReader{objects: objects}, objects: map[string]kernelObject{}}
+		s.readers = append(s.readers, nr)
+		s.addObjects(nr, objects, nil, host, "")
+		m := newHarness(t, s).collect(t)
+		points := sumPoints(m["brakebear.class.sent"])
+		if len(points) != 1 {
+			t.Fatalf("class sent points %+v", points)
+		}
+		client, ok := points[0].Attributes.Value("brakebear.uplink.client")
+		if host != ok || (host && client.AsString() != "beacon") {
+			t.Fatalf("host=%v: client label %q present=%v", host, client.AsString(), ok)
+		}
+	}
+}

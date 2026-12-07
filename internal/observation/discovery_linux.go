@@ -116,6 +116,7 @@ type snapshot struct {
 	sources     int
 	excluded    int
 	infoDue     bool
+	tcLabels    map[string]map[string][]attribute.KeyValue
 }
 
 type iface struct {
@@ -326,7 +327,7 @@ func observerIdentity(
 
 //nolint:gocyclo,cyclop,funlen // Reconcile one bounded topology snapshot.
 func discover(ctx context.Context, cfg Config, cli *client.Client, observer []attribute.KeyValue) (*snapshot, error) {
-	s := &snapshot{infoDue: true}
+	s := &snapshot{infoDue: true, tcLabels: cfg.TCLabels}
 	success := false
 	defer func() {
 		if !success {
@@ -499,12 +500,16 @@ func (s *snapshot) addObjects(nr *namespaceReader, objects []kernelObject, selec
 			src.rx = attribute.NewSet(append(slices.Clone(ifc.attrs), keyDirection.String(directionReceive))...)
 			src.tx = attribute.NewSet(append(slices.Clone(ifc.attrs), keyDirection.String(directionTransmit))...)
 		} else {
-			src.attrs = attribute.NewSet(append(slices.Clone(ifc.attrs),
+			attrs := append(slices.Clone(ifc.attrs),
 				attribute.String("brakebear.tc.kind", o.tcKind),
 				attribute.String("brakebear.tc.handle", tcHandle(o.handle)),
 				attribute.String("brakebear.tc.parent", tcParent(o.parent)),
 				keyDirection.String(trafficDirection(ifc.scope, o.tcKind)),
-			)...)
+			)
+			if host {
+				attrs = append(attrs, s.tcLabels[ifc.name][tcHandle(o.handle)]...)
+			}
+			src.attrs = attribute.NewSet(attrs...)
 		}
 		nr.objects[o.key] = o
 		nr.sources = append(nr.sources, src)

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 const defaultSampleInterval = 100 * time.Millisecond
@@ -19,6 +21,9 @@ type Config struct {
 	HostInterfaces []string        `mapstructure:"host_interfaces"`
 	Services       []ServiceConfig `mapstructure:"services"`
 	ProviderCaps   []ProviderCap   `mapstructure:"provider_caps"`
+	// TCLabels adds attributes to the tc classes and qdiscs of host interfaces,
+	// keyed by interface name and then tc handle.
+	TCLabels map[string]map[string][]attribute.KeyValue `mapstructure:"-"`
 }
 
 type ServiceConfig struct {
