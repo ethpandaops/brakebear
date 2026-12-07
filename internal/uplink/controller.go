@@ -138,10 +138,15 @@ func (c *Controller) Run(ctx context.Context, devs Devices) (retErr error) {
 	if err := c.reconcile(ctx); err != nil {
 		return fmt.Errorf("initial uplink setup: %w", err)
 	}
-	c.log.WithFields(logrus.Fields{
+	fields := logrus.Fields{
 		"uplink": devs.Uplink, "bridge": devs.Bridge, "iptables": c.tables[false], "upload": c.cfg.UploadRate, "download": c.cfg.DownloadRate,
-		"latency": c.cfg.Latency, "jitter": c.cfg.Jitter, "loss": c.cfg.Loss,
-	}).Info("Uplink shaping active")
+	}
+	for k, v := range map[string]string{"latency": c.cfg.Latency, "jitter": c.cfg.Jitter, "loss": c.cfg.Loss} {
+		if v != "" {
+			fields[k] = v
+		}
+	}
+	c.log.WithFields(fields).Info("Uplink shaping active")
 
 	changes := make(chan struct{}, 1)
 	go c.watchEvents(ctx, changes)
@@ -258,7 +263,7 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 		if c.installed[dev] && len(problems) == 0 {
 			return nil
 		}
-		reason := "left by an earlier run"
+		reason := "was left by an earlier run"
 		if c.installed[dev] {
 			reason = "drifted"
 		}
@@ -364,15 +369,21 @@ func (c *Controller) cleanup() error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	var errs []error
+	touched := false
 	for _, dev := range []string{c.devs.Uplink, c.devs.Bridge} {
 		if c.installed[dev] {
+			touched = true
 			errs = append(errs, c.removeTree(ctx, dev))
 		}
 	}
 	for ipv6, bin := range c.tables {
 		if c.chains[ipv6] {
+			touched = true
 			errs = append(errs, removeChain(ctx, bin))
 		}
+	}
+	if !touched {
+		return nil
 	}
 	if err := errors.Join(errs...); err != nil {
 		c.log.WithError(err).Error("Uplink shaping not fully removed")

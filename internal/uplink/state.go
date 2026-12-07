@@ -88,6 +88,8 @@ func (st tcState) owner() (rootOwner, string) {
 	}
 }
 
+// wantClass is one HTB class as the kernel dumps it; classes directly under
+// the qdisc report TC_H_ROOT as their parent, not the qdisc handle.
 type wantClass struct{ parent, rate, ceil uint64 }
 
 // problems lists every way the device's tree differs from the one treeCommands
@@ -98,8 +100,8 @@ func (st tcState) problems(limit uint64, clients int, emu *emulation) []string {
 	total := limit / 8
 	share := limit / uint64(clients) / 8
 	wantClasses := map[uint32]wantClass{
-		parentClassID: {uint64(rootHandleID), total, total},
-		otherClassID:  {uint64(rootHandleID), otherRateBits / 8, otherRateBits / 8},
+		parentClassID: {uint64(netlink.HANDLE_ROOT), total, total},
+		otherClassID:  {uint64(netlink.HANDLE_ROOT), otherRateBits / 8, otherRateBits / 8},
 	}
 	wantQdiscs := map[uint32]uint32{rootHandleID: netlink.HANDLE_ROOT, otherLeafID: otherClassID}
 	for i := range clients {
