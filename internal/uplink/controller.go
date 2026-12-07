@@ -40,6 +40,7 @@ type Controller struct {
 	rules     map[bool]string
 	installed map[string]bool
 	tables    map[bool]string
+	emu       *emulation
 }
 
 func New(cfg Config, log logrus.FieldLogger) (*Controller, error) {
@@ -49,7 +50,9 @@ func New(cfg Config, log logrus.FieldLogger) (*Controller, error) {
 	upload, _ := types.ParseRate(cfg.UploadRate)
 	download, _ := types.ParseRate(cfg.DownloadRate)
 	interval, _ := cfg.reconcileInterval()
+	emu, _ := cfg.emulation()
 	return &Controller{
+		emu:       emu,
 		cfg:       cfg,
 		log:       log.WithField("package", "uplink"),
 		upload:    upload,
@@ -130,6 +133,7 @@ func (c *Controller) Run(ctx context.Context, devs Devices) error {
 	}
 	c.log.WithFields(logrus.Fields{
 		"uplink": devs.Uplink, "bridge": devs.Bridge, "iptables": c.tables[false], "upload": c.cfg.UploadRate, "download": c.cfg.DownloadRate,
+		"latency": c.cfg.Latency, "jitter": c.cfg.Jitter, "loss": c.cfg.Loss,
 	}).Info("Uplink shaping active")
 
 	changes := make(chan struct{}, 1)
@@ -250,7 +254,7 @@ func (c *Controller) ensureTree(ctx context.Context, dev string, limit *types.Ra
 		return foreignRoot(dev, root)
 	}
 	c.log.WithFields(logrus.Fields{"device": dev, "limit": tcRate(limit.ToBytes() * 8)}).Info("Installing uplink tree")
-	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients)) {
+	for _, cmd := range treeCommands(dev, limit, len(c.cfg.Clients), c.emu) {
 		if _, err := run(ctx, nil, cmd...); err != nil {
 			c.removeTree(context.Background(), dev)
 			return fmt.Errorf("install tree on %s: %w", dev, err)
@@ -286,6 +290,15 @@ func (c *Controller) treeIntact(ctx context.Context, dev string) bool {
 	filters, err := run(ctx, nil, "tc", "filter", "show", "dev", dev, "parent", rootHandle)
 	if err != nil {
 		return false
+	}
+	qdiscs, err := run(ctx, nil, "tc", "qdisc", "show", "dev", dev)
+	if err != nil {
+		return false
+	}
+	for i := range c.cfg.Clients {
+		if !strings.Contains(qdiscs, "qdisc "+leafKind(c.emu)+" "+clientLeaf(i)+" parent "+clientClass(i)+" ") {
+			return false
+		}
 	}
 	for _, want := range expectedClasses(len(c.cfg.Clients)) {
 		if !strings.Contains(classes, "class htb "+want+" ") {

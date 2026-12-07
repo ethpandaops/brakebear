@@ -45,7 +45,7 @@ func TestTreeSplitsGbitRateWithoutOvercommitting(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := ""
-	for _, c := range treeCommands("eth0", limit, 2) {
+	for _, c := range treeCommands("eth0", limit, 2, nil) {
 		all += strings.Join(c, " ") + "\n"
 	}
 	if !strings.Contains(all, "classid b0:10 htb rate 500000000bit ceil 1000000000bit") {
@@ -86,7 +86,7 @@ func TestTreeCommandsShareOneParentLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmds := treeCommands("eth0", limit, 2)
+	cmds := treeCommands("eth0", limit, 2, nil)
 	var joined []string
 	for _, c := range cmds {
 		joined = append(joined, strings.Join(c, " "))
@@ -128,6 +128,41 @@ func TestTCLabelsNameLanesPerDirection(t *testing.T) {
 	} {
 		if got := get(c.dev, c.handle, c.key); got != c.want {
 			t.Fatalf("%s %s %s = %q, want %q", c.dev, c.handle, c.key, got, c.want)
+		}
+	}
+}
+
+func TestEmulationSplitsRoundTripAndSizesNetemQueue(t *testing.T) {
+	cfg := Config{Enabled: true, Network: "shared", UploadRate: "50Mbps", DownloadRate: "100Mbps",
+		Clients: []Client{{Name: "beacon"}, {Name: "execution"}}, Latency: "100ms", Jitter: "10ms", Loss: "0.5%"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	emu, err := cfg.emulation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit, _ := types.ParseRate("1Gbps")
+	all := ""
+	for _, c := range treeCommands("eth0", limit, 2, emu) {
+		all += strings.Join(c, " ") + "\n"
+	}
+	for _, want := range []string{
+		"parent b0:10 handle b1: netem limit 9166 delay 50000us 5000us loss 0.5%",
+		"parent b0:11 handle b2: netem limit 9166 delay 50000us 5000us loss 0.5%",
+		"parent b0:ff handle af: fq_codel",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %q in\n%s", want, all)
+		}
+	}
+	none, _ := (&Config{}).emulation()
+	if got := strings.Join(leafQdisc(1_000_000_000, none), " "); got != "fq_codel" {
+		t.Fatalf("leaf without emulation = %q", got)
+	}
+	for _, bad := range []Config{{Jitter: "5ms"}, {Latency: "10ms", Jitter: "20ms"}, {Loss: "150%"}} {
+		if _, err := bad.emulation(); err == nil {
+			t.Fatalf("accepted %+v", bad)
 		}
 	}
 }

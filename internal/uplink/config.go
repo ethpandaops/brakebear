@@ -27,6 +27,12 @@ type Config struct {
 	UploadRate        string   `mapstructure:"upload_rate"`
 	Clients           []Client `mapstructure:"clients"`
 	ReconcileInterval string   `mapstructure:"reconcile_interval"`
+	// Latency is the added round trip, applied half on upload and half on download.
+	Latency string `mapstructure:"latency"`
+	// Jitter varies the latency, split across the directions the same way.
+	Jitter string `mapstructure:"jitter"`
+	// Loss drops this percentage of client packets in each direction.
+	Loss string `mapstructure:"loss"`
 }
 
 // Client is one container whose internet traffic shares the uplink limit.
@@ -62,7 +68,52 @@ func (c *Config) Validate() error {
 	if _, err := c.reconcileInterval(); err != nil {
 		return err
 	}
+	if _, err := c.emulation(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// emulation is the netem setting for one direction of a client lane, or nil
+// when no latency, jitter or loss is configured.
+type emulation struct {
+	delay, jitter time.Duration
+	loss          float64
+}
+
+func (c *Config) emulation() (*emulation, error) {
+	if c.Latency == "" && c.Jitter == "" && c.Loss == "" {
+		return nil, nil
+	}
+	e := &emulation{}
+	if c.Latency != "" {
+		d, err := types.ParseDuration(c.Latency)
+		if err != nil {
+			return nil, fmt.Errorf("uplink.latency: %w", err)
+		}
+		e.delay = time.Duration(d.ToNanoseconds() / 2)
+	}
+	if c.Jitter != "" {
+		if c.Latency == "" {
+			return nil, errors.New("uplink.jitter needs uplink.latency")
+		}
+		d, err := types.ParseDuration(c.Jitter)
+		if err != nil {
+			return nil, fmt.Errorf("uplink.jitter: %w", err)
+		}
+		e.jitter = time.Duration(d.ToNanoseconds() / 2)
+		if e.jitter > e.delay {
+			return nil, errors.New("uplink.jitter must not exceed uplink.latency")
+		}
+	}
+	if c.Loss != "" {
+		l, err := types.ParseLoss(c.Loss)
+		if err != nil {
+			return nil, fmt.Errorf("uplink.loss: %w", err)
+		}
+		e.loss = *l
+	}
+	return e, nil
 }
 
 func validRate(s string, clients int) error {

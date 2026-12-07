@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -59,7 +60,7 @@ func htbBurst(bits uint64) string {
 	return strconv.FormatUint(max(gsoPackets, bits/8/1000), 10)
 }
 
-func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
+func treeCommands(dev string, limit *types.Rate, clients int, emu *emulation) [][]string {
 	total := limit.ToBytes() * 8
 	share := total / uint64(clients)
 	cmds := [][]string{
@@ -71,12 +72,40 @@ func treeCommands(dev string, limit *types.Rate, clients int) [][]string {
 	for i := range clients {
 		cmds = append(cmds,
 			[]string{"tc", "class", "add", "dev", dev, "parent", parentClass, "classid", clientClass(i), "htb", "rate", tcRate(share), "ceil", tcRate(total), "burst", htbBurst(share), "cburst", htbBurst(total)},
-			[]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i), "fq_codel"},
+			append([]string{"tc", "qdisc", "add", "dev", dev, "parent", clientClass(i), "handle", clientLeaf(i)}, leafQdisc(total, emu)...),
 			[]string{"tc", "filter", "add", "dev", dev, "parent", rootHandle, "protocol", "all", "prio", "10",
 				"handle", fmt.Sprintf("0x%x/0x%x", clientMark(i), markMask), "fw", "classid", clientClass(i)},
 		)
 	}
 	return cmds
+}
+
+// leafQdisc is the queue at the end of a client lane: fq_codel, or netem when
+// latency, jitter or loss is configured. netem holds every delayed packet, so
+// its limit covers twice the lane's ceiling over the delay, in 1500 B packets.
+func leafQdisc(ceilBits uint64, emu *emulation) []string {
+	if emu == nil {
+		return []string{"fq_codel"}
+	}
+	inFlight := ceilBits / 8 * uint64(emu.delay+emu.jitter) / uint64(time.Second) / 1500
+	args := []string{"netem", "limit", strconv.FormatUint(max(1000, 2*inFlight), 10)}
+	if emu.delay > 0 {
+		args = append(args, "delay", fmt.Sprintf("%dus", emu.delay.Microseconds()))
+		if emu.jitter > 0 {
+			args = append(args, fmt.Sprintf("%dus", emu.jitter.Microseconds()))
+		}
+	}
+	if emu.loss > 0 {
+		args = append(args, "loss", strconv.FormatFloat(emu.loss, 'f', -1, 64)+"%")
+	}
+	return args
+}
+
+func leafKind(emu *emulation) string {
+	if emu == nil {
+		return "fq_codel"
+	}
+	return "netem"
 }
 
 func markRules(devs Devices, addrs []clientAddrs, ipv6 bool) [][]string {
