@@ -93,13 +93,13 @@ func TestProblemsAcceptHealthyTreeAndCatchBehaviourDrift(t *testing.T) {
 
 	mutate := map[string]func(*tcState){
 		"shared class reparented": func(st *tcState) { st.classes[0] = class(parentClassID, rootHandleID, 125_000_000, 125_000_000) },
-		"lane rate":          func(st *tcState) { st.classes[2] = class(clientClassID(0), parentClassID, 1_000, 125_000_000) },
-		"shared ceil":        func(st *tcState) { st.classes[0] = class(parentClassID, netlink.HANDLE_ROOT, 125_000_000, 250_000_000) },
-		"default class":      func(st *tcState) { st.qdiscs[0] = qd(&netlink.Htb{Defcls: 0x10}, rootHandleID, netlink.HANDLE_ROOT) },
-		"missing filter":     func(st *tcState) { st.filters = st.filters[:1] },
-		"ipv4-only filter":   func(st *tcState) { st.filters[1].Attrs().Protocol = unix.ETH_P_IP },
-		"filter prio":        func(st *tcState) { st.filters[0].Attrs().Priority = 1 },
-		"missing other leaf": func(st *tcState) { st.qdiscs = append(st.qdiscs[:1], st.qdiscs[2:]...) },
+		"lane rate":               func(st *tcState) { st.classes[2] = class(clientClassID(0), parentClassID, 1_000, 125_000_000) },
+		"shared ceil":             func(st *tcState) { st.classes[0] = class(parentClassID, netlink.HANDLE_ROOT, 125_000_000, 250_000_000) },
+		"default class":           func(st *tcState) { st.qdiscs[0] = qd(&netlink.Htb{Defcls: 0x10}, rootHandleID, netlink.HANDLE_ROOT) },
+		"missing filter":          func(st *tcState) { st.filters = st.filters[:1] },
+		"ipv4-only filter":        func(st *tcState) { st.filters[1].Attrs().Protocol = unix.ETH_P_IP },
+		"filter prio":             func(st *tcState) { st.filters[0].Attrs().Priority = 1 },
+		"missing other leaf":      func(st *tcState) { st.qdiscs = append(st.qdiscs[:1], st.qdiscs[2:]...) },
 		"extra qdisc": func(st *tcState) {
 			st.qdiscs = append(st.qdiscs, qd(&netlink.FqCodel{}, netlink.MakeHandle(0xc0, 0), otherClassID))
 		},
