@@ -78,3 +78,14 @@ func TestValidateRejectsJitterWithoutLatency(t *testing.T) {
 		t.Fatalf("jitter with latency rejected: %v", err)
 	}
 }
+
+func TestValidateRejectsNonPositiveDNSCheckInterval(t *testing.T) {
+	t.Parallel()
+	for _, interval := range []string{"0s", "-1s"} {
+		c := validContainer()
+		c.Exclusions = &ExclusionsConfig{DNS: &DNSConfig{Names: []string{"localhost"}, CheckInterval: interval}}
+		if err := validateContainer(c); err == nil || !strings.Contains(err.Error(), "must be positive") {
+			t.Fatalf("check_interval %s: got %v, want a must be positive error", interval, err)
+		}
+	}
+}

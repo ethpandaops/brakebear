@@ -721,8 +721,12 @@ func validateDNSCheckIntervalForConfig(config *DNSConfig, context string) error 
 		return nil
 	}
 
-	if _, err := time.ParseDuration(config.CheckInterval); err != nil {
+	interval, err := time.ParseDuration(config.CheckInterval)
+	if err != nil {
 		return fmt.Errorf("%s: invalid check_interval '%s': %w", context, config.CheckInterval, err)
+	}
+	if interval <= 0 {
+		return fmt.Errorf("%s: check_interval '%s' must be positive", context, config.CheckInterval)
 	}
 	return nil
 }
@@ -734,8 +738,12 @@ func validateDNSCheckInterval(config *DNSConfig, index int) error {
 		return nil
 	}
 
-	if _, err := time.ParseDuration(config.CheckInterval); err != nil {
+	interval, err := time.ParseDuration(config.CheckInterval)
+	if err != nil {
 		return fmt.Errorf("exclude network %d: invalid dns_config.check_interval '%s': %w", index, config.CheckInterval, err)
+	}
+	if interval <= 0 {
+		return fmt.Errorf("exclude network %d: dns_config.check_interval '%s' must be positive", index, config.CheckInterval)
 	}
 	return nil
 }

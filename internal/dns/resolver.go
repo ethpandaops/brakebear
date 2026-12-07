@@ -244,6 +244,10 @@ func (r *Resolver) resolveHost(ctx context.Context, hostname string) ([]string, 
 	return allIPs, nil
 }
 
+// periodicLookupTimeout bounds each lookup of a periodic job, so a hung
+// resolver cannot stall the job or Stop.
+const periodicLookupTimeout = 30 * time.Second
+
 // startPeriodicResolutionWithCallback starts background DNS resolution with change detection
 func (r *Resolver) startPeriodicResolutionWithCallback(ctx context.Context, hostnames []string, interval time.Duration, callback DNSChangeCallback) {
 	// Compare with what this job saw last, not the cache: an expired cache
@@ -268,8 +272,11 @@ func (r *Resolver) startPeriodicResolutionWithCallback(ctx context.Context, host
 				for _, hostname := range hostnames {
 					oldIPs := lastIPs[hostname]
 
-					// Resolve new IPs
-					newIPs, err := r.resolveHost(ctx, hostname)
+					// Resolve new IPs. ctx lives as long as the job, so each
+					// lookup gets its own deadline.
+					lookupCtx, cancel := context.WithTimeout(ctx, periodicLookupTimeout)
+					newIPs, err := r.resolveHost(lookupCtx, hostname)
+					cancel()
 					if err != nil {
 						r.log.WithError(err).WithField("hostname", hostname).Warn("Periodic DNS resolution failed")
 						continue
