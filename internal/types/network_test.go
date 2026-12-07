@@ -58,6 +58,9 @@ func getValidateCIDRRangeTestCases() []struct {
 		{"invalid IPv6 format", "2001:db8::1/", true, "invalid CIDR format"},
 		{"IPv4 prefix too large", "192.168.1.0/33", true, "invalid CIDR format"},
 		{"IPv6 prefix too large", "2001:db8::/129", true, "invalid CIDR format"},
+		{"IPv4-mapped IPv6", "::ffff:10.0.0.0/104", true, "use the IPv4 range 10.0.0.0/8"},
+		{"IPv4-mapped IPv6 host", "::ffff:192.0.2.1/128", true, "use the IPv4 range 192.0.2.1/32"},
+		{"IPv6 above the IPv4-mapped range", "::ffff:0:0/95", false, ""},
 	}
 }
 
@@ -96,6 +99,28 @@ func TestGetDefaultPrivateRanges(t *testing.T) {
 	for i, cidr := range ranges {
 		if err := ValidateCIDRRange(cidr); err != nil {
 			t.Errorf("invalid CIDR range at index %d: %s - %v", i, cidr, err)
+		}
+	}
+}
+
+func TestParseRateRejectsWhatTCWouldNotGet(t *testing.T) {
+	t.Parallel()
+	// Fractions would be truncated (1.5Mbps to 1mbit, 0.5Mbps to 0, which is
+	// no limit), and rates under 8bps are 0 bytes per second, also no limit.
+	for _, s := range []string{"1.5Mbps", "0.5Mbps", "2.5Gbps", "7bps", "1bps"} {
+		if r, err := ParseRate(s); err == nil {
+			t.Errorf("%s parses as %v", s, r)
+		}
+	}
+	for s, want := range map[string]Rate{
+		"1500kbps": {1500, "kbps"},
+		"1.0Mbps":  {1, "mbps"},
+		"8bps":     {8, "bps"},
+		"0gbps":    {0, "gbps"},
+	} {
+		r, err := ParseRate(s)
+		if err != nil || *r != want {
+			t.Errorf("%s parses as %v, %v; want %v", s, r, err, want)
 		}
 	}
 }

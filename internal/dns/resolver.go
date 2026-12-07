@@ -91,6 +91,13 @@ func (r *Resolver) Stop() error {
 		r.cancel()
 	}
 
+	r.resolutionsMu.Lock()
+	for jobKey, resolution := range r.resolutions {
+		resolution.cancel()
+		delete(r.resolutions, jobKey)
+	}
+	r.resolutionsMu.Unlock()
+
 	r.wg.Wait()
 
 	r.log.Info("DNS resolver service stopped")
@@ -237,8 +244,19 @@ func (r *Resolver) resolveHost(ctx context.Context, hostname string) ([]string, 
 	return allIPs, nil
 }
 
+// periodicLookupTimeout bounds each lookup of a periodic job, so a hung
+// resolver cannot stall the job or Stop.
+const periodicLookupTimeout = 30 * time.Second
+
 // startPeriodicResolutionWithCallback starts background DNS resolution with change detection
 func (r *Resolver) startPeriodicResolutionWithCallback(ctx context.Context, hostnames []string, interval time.Duration, callback DNSChangeCallback) {
+	// Compare with what this job saw last, not the cache: an expired cache
+	// entry would report no old IPs, so stale ones would never be removed.
+	lastIPs := make(map[string][]string, len(hostnames))
+	for _, hostname := range hostnames {
+		lastIPs[hostname], _ = r.GetCachedIPs(hostname)
+	}
+
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
@@ -252,15 +270,18 @@ func (r *Resolver) startPeriodicResolutionWithCallback(ctx context.Context, host
 				return
 			case <-ticker.C:
 				for _, hostname := range hostnames {
-					// Get old IPs from cache
-					oldIPs, _ := r.GetCachedIPs(hostname)
+					oldIPs := lastIPs[hostname]
 
-					// Resolve new IPs
-					newIPs, err := r.resolveHost(ctx, hostname)
+					// Resolve new IPs. ctx lives as long as the job, so each
+					// lookup gets its own deadline.
+					lookupCtx, cancel := context.WithTimeout(ctx, periodicLookupTimeout)
+					newIPs, err := r.resolveHost(lookupCtx, hostname)
+					cancel()
 					if err != nil {
 						r.log.WithError(err).WithField("hostname", hostname).Warn("Periodic DNS resolution failed")
 						continue
 					}
+					lastIPs[hostname] = newIPs
 
 					// Check if IPs changed and notify callback
 					if callback != nil && r.ipsChanged(oldIPs, newIPs) {

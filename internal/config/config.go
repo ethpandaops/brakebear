@@ -11,6 +11,7 @@ import (
 	"github.com/ethpandaops/brakebear/internal/uplink"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
+	"go.yaml.in/yaml/v3"
 )
 
 // Config represents the main configuration structure for BrakeBear
@@ -116,6 +117,9 @@ func LoadConfig(path string) (*Config, error) {
 	if err := viper.Unmarshal(&config); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal configuration: %w", err)
 	}
+	if err := readLabelsAsWritten(path, &config); err != nil {
+		return nil, err
+	}
 
 	// Decode optional observation separately: a malformed observer must not
 	// stop an otherwise valid shaper. Collect-only intent fails closed.
@@ -136,6 +140,29 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return &config, nil
+}
+
+// readLabelsAsWritten replaces the containers' labels with the ones in the
+// file: viper lowercases map keys, but Docker label keys are case sensitive.
+func readLabelsAsWritten(path string, config *Config) error {
+	data, err := os.ReadFile(path) //nolint:gosec // The operator chooses the configuration file; viper read it already.
+	if err != nil {
+		return fmt.Errorf("failed to read configuration file: %w", err)
+	}
+	var file struct {
+		DockerContainers []struct {
+			Labels map[string]string `yaml:"labels"`
+		} `yaml:"docker_containers"`
+	}
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return fmt.Errorf("failed to read docker_containers labels: %w", err)
+	}
+	for i, c := range file.DockerContainers {
+		if i < len(config.DockerContainers) && c.Labels != nil {
+			config.DockerContainers[i].Labels = c.Labels
+		}
+	}
+	return nil
 }
 
 // Validate validates the entire configuration including all containers
@@ -534,6 +561,9 @@ func (c *ContainerConfig) validateDurationParams() error {
 	}
 
 	if c.Jitter != "" {
+		if c.Latency == "" {
+			return errors.New("jitter needs latency")
+		}
 		if _, err := types.ParseDuration(c.Jitter); err != nil {
 			return fmt.Errorf("invalid jitter: %w", err)
 		}
@@ -597,6 +627,32 @@ func validateExclusionsConfig(exclusions *ExclusionsConfig) error {
 
 	// Private networks is just a boolean, no validation needed beyond type checking
 
+	return validateExclusionFilterCount(exclusions)
+}
+
+// validateExclusionFilterCount rejects exclusions that need more tc filters
+// than an interface has priorities for: every range takes one filter and
+// every port two (IPv4 and IPv6). DNS names and Docker networks add ranges at
+// runtime; those are checked when the filters are built.
+func validateExclusionFilterCount(exclusions *ExclusionsConfig) error {
+	filters := 0
+	if exclusions.PrivateNetworks != nil && *exclusions.PrivateNetworks {
+		filters += len(types.GetDefaultPrivateRanges())
+	}
+	if exclusions.CIDR != nil {
+		filters += len(exclusions.CIDR.Ranges)
+	}
+	if exclusions.Ports != nil {
+		specs, err := types.ParsePortConfig(&types.PortConfig{TCP: exclusions.Ports.TCP, UDP: exclusions.Ports.UDP})
+		if err != nil {
+			return fmt.Errorf("ports: %w", err)
+		}
+		filters += 2 * len(specs)
+	}
+	if filters > types.MaxExclusionFilters {
+		return fmt.Errorf("exclusions need %d tc filters (one per range, two per port), at most %d fit: exclude fewer ports or ranges",
+			filters, types.MaxExclusionFilters)
+	}
 	return nil
 }
 
@@ -665,8 +721,12 @@ func validateDNSCheckIntervalForConfig(config *DNSConfig, context string) error 
 		return nil
 	}
 
-	if _, err := time.ParseDuration(config.CheckInterval); err != nil {
+	interval, err := time.ParseDuration(config.CheckInterval)
+	if err != nil {
 		return fmt.Errorf("%s: invalid check_interval '%s': %w", context, config.CheckInterval, err)
+	}
+	if interval <= 0 {
+		return fmt.Errorf("%s: check_interval '%s' must be positive", context, config.CheckInterval)
 	}
 	return nil
 }
@@ -678,8 +738,12 @@ func validateDNSCheckInterval(config *DNSConfig, index int) error {
 		return nil
 	}
 
-	if _, err := time.ParseDuration(config.CheckInterval); err != nil {
+	interval, err := time.ParseDuration(config.CheckInterval)
+	if err != nil {
 		return fmt.Errorf("exclude network %d: invalid dns_config.check_interval '%s': %w", index, config.CheckInterval, err)
+	}
+	if interval <= 0 {
+		return fmt.Errorf("exclude network %d: dns_config.check_interval '%s' must be positive", index, config.CheckInterval)
 	}
 	return nil
 }

@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+const (
+	// MaxFilterPriority is the largest tc filter priority one parent can hold:
+	// every u32 filter at a new priority gets its own hash table, and the
+	// kernel's cls_u32 hands out at most 0x7FF hash table ids per parent
+	// (gen_new_htid), so the 2048th priority fails with ENOMEM.
+	MaxFilterPriority = 2047
+	// MaxExclusionFilters is how many exclusion filters fit on one interface:
+	// each takes its own priority, and two are left for the catch-all filters.
+	MaxExclusionFilters = MaxFilterPriority - 2
+)
+
 // ExcludeNetwork represents a network exclusion configuration
 type ExcludeNetwork struct {
 	Type                string
@@ -77,9 +88,16 @@ func ValidateCIDRRange(cidr string) error {
 		return errors.New("CIDR range cannot be empty")
 	}
 
-	_, err := ParseCIDR(cidr)
+	ipNet, err := ParseCIDR(cidr)
 	if err != nil {
 		return fmt.Errorf("invalid CIDR format '%s': %w (examples: IPv4: 192.168.1.0/24, 10.0.0.0/8; IPv6: 2001:db8::/32, fc00::/7)", cidr, err)
+	}
+
+	// An IPv4-mapped IPv6 range such as ::ffff:10.0.0.0/104 means IPv4
+	// addresses, but tc's IPv4 "match ip" does not accept it in that form.
+	if len(ipNet.IP) == net.IPv6len && ipNet.IP.To4() != nil {
+		ones, _ := ipNet.Mask.Size()
+		return fmt.Errorf("IPv4-mapped IPv6 range '%s': use the IPv4 range %s/%d", cidr, ipNet.IP.To4(), ones-8*(net.IPv6len-net.IPv4len))
 	}
 
 	return nil

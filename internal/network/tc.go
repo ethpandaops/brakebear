@@ -16,12 +16,34 @@ import (
 	"github.com/ethpandaops/brakebear/internal/types"
 )
 
+const (
+	// limitedClass is the HTB class that carries the shaped traffic.
+	limitedClass = "1:1"
+	// portsExclusion is the exclusion type of port exclusions.
+	portsExclusion = "ports"
+)
+
 // ProtocolConfig defines the dual-stack protocol configuration for traffic control
 type ProtocolConfig struct {
-	IPv4Enabled  bool
-	IPv6Enabled  bool
-	IPv4Priority int
-	IPv6Priority int
+	IPv4Enabled bool
+	IPv6Enabled bool
+}
+
+// priorities hands out tc filter priorities on one parent. Filters are
+// consulted lowest priority first and a priority holds filters of a single
+// protocol, so every exclusion takes its own priority and the catch-all
+// filters take the ones after the last exclusion.
+type priorities struct {
+	next int
+}
+
+func (p *priorities) take() (int, error) {
+	if p.next > types.MaxFilterPriority {
+		return 0, fmt.Errorf("more than %d exclusion filters on one interface: exclude fewer ports or ranges", types.MaxExclusionFilters)
+	}
+	prio := p.next
+	p.next++
+	return prio, nil
 }
 
 // TCManager manages traffic control operations using tc commands
@@ -35,10 +57,8 @@ func NewTCManager(log logrus.FieldLogger) *TCManager {
 	return &TCManager{
 		log: log.WithField("package", "network.tc"),
 		protocol: &ProtocolConfig{
-			IPv4Enabled:  true,
-			IPv6Enabled:  true,
-			IPv4Priority: 1,   // IPv4 filters start at priority 1
-			IPv6Priority: 100, // IPv6 filters start at priority 100 (separate range)
+			IPv4Enabled: true,
+			IPv6Enabled: true,
 		},
 	}
 }
@@ -128,14 +148,13 @@ func (t *TCManager) GetInterfaces() ([]string, error) {
 
 // generateExclusionFilters creates tc filter commands for excluded CIDR ranges with dual-stack support
 // Uses smart filtering to avoid excluding the container's own traffic
-func (t *TCManager) generateExclusionFilters(ifaceName string, parent string, excludeRanges []string, isIngress bool) [][]string {
+func (t *TCManager) generateExclusionFilters(
+	ifaceName string, parent string, excludeRanges []string, isIngress bool, prios *priorities,
+) ([][]string, error) {
 	var filters [][]string
-	ipv4Priority := t.protocol.IPv4Priority
-	ipv6Priority := t.protocol.IPv6Priority
 
 	for _, cidr := range excludeRanges {
 		var protocol, matchPrefix string
-		var priority int
 
 		switch {
 		case isIPv4CIDR(cidr):
@@ -144,22 +163,23 @@ func (t *TCManager) generateExclusionFilters(ifaceName string, parent string, ex
 			}
 			protocol = "ip"
 			matchPrefix = "ip"
-			priority = ipv4Priority
-			ipv4Priority++
 		case isIPv6CIDR(cidr):
 			if !t.protocol.IPv6Enabled {
 				continue // Skip IPv6 if disabled
 			}
 			protocol = "ipv6"
 			matchPrefix = "ip6"
-			priority = ipv6Priority
-			ipv6Priority++
 		default:
 			t.log.WithFields(logrus.Fields{
 				"interface": ifaceName,
 				"cidr":      cidr,
 			}).Warn("Invalid CIDR range, skipping")
 			continue
+		}
+
+		priority, err := prios.take()
+		if err != nil {
+			return nil, err
 		}
 
 		if isIngress {
@@ -197,28 +217,24 @@ func (t *TCManager) generateExclusionFilters(ifaceName string, parent string, ex
 		}
 	}
 
-	return filters
+	return filters, nil
 }
 
 // generatePortExclusionFilters creates tc filter commands for excluded ports with dual-stack support
-func (t *TCManager) generatePortExclusionFilters(ifaceName string, parent string, portConfig *types.PortConfig, isIngress bool) [][]string {
+func (t *TCManager) generatePortExclusionFilters(
+	ifaceName string, parent string, portConfig *types.PortConfig, isIngress bool, prios *priorities,
+) ([][]string, error) {
 	if portConfig == nil {
-		return nil
+		return nil, nil
 	}
 
 	// Parse port configuration
 	portSpecs, err := types.ParsePortConfig(portConfig)
 	if err != nil {
-		t.log.WithFields(logrus.Fields{
-			"interface": ifaceName,
-			"error":     err,
-		}).Error("Failed to parse port configuration")
-		return nil
+		return nil, fmt.Errorf("failed to parse port configuration: %w", err)
 	}
 
 	var filters [][]string
-	ipv4Priority := t.protocol.IPv4Priority
-	ipv6Priority := t.protocol.IPv6Priority
 
 	// Generate filters for each port specification
 	for _, spec := range portSpecs {
@@ -245,6 +261,10 @@ func (t *TCManager) generatePortExclusionFilters(ifaceName string, parent string
 
 		// Create IPv4 filter if enabled
 		if t.protocol.IPv4Enabled {
+			ipv4Priority, err := prios.take()
+			if err != nil {
+				return nil, err
+			}
 			filters = append(filters, []string{
 				"tc", "filter", "add", "dev", ifaceName, "parent", parent,
 				"protocol", "ip", "prio", strconv.Itoa(ipv4Priority), "u32",
@@ -260,11 +280,14 @@ func (t *TCManager) generatePortExclusionFilters(ifaceName string, parent string
 				"priority":   ipv4Priority,
 				"direction":  map[bool]string{true: "ingress", false: "egress"}[isIngress],
 			}).Debug("Created IPv4 port exclusion filter")
-			ipv4Priority++
 		}
 
 		// Create IPv6 filter if enabled
 		if t.protocol.IPv6Enabled {
+			ipv6Priority, err := prios.take()
+			if err != nil {
+				return nil, err
+			}
 			filters = append(filters, []string{
 				"tc", "filter", "add", "dev", ifaceName, "parent", parent,
 				"protocol", "ipv6", "prio", strconv.Itoa(ipv6Priority), "u32",
@@ -280,11 +303,57 @@ func (t *TCManager) generatePortExclusionFilters(ifaceName string, parent string
 				"priority":   ipv6Priority,
 				"direction":  map[bool]string{true: "ingress", false: "egress"}[isIngress],
 			}).Debug("Created IPv6 port exclusion filter")
-			ipv6Priority++
 		}
 	}
 
-	return filters
+	return filters, nil
+}
+
+// generateFilters creates the exclusion filters, each at its own priority,
+// followed by the catch-all filters that send the rest to the limited class 1:1.
+func (t *TCManager) generateFilters(ifaceName string, limits *types.NetworkLimits, isIngress bool) ([][]string, error) {
+	// Note: DNS resolver not available at TC level, so DNS exclusions won't be resolved here
+	// This is handled at a higher level in the service
+	excludeRanges, err := types.ParseExcludeNetworks(limits.ExcludeNetworks, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse exclude networks: %w", err)
+	}
+
+	prios := &priorities{next: 1}
+	filters, err := t.generateExclusionFilters(ifaceName, "1:", excludeRanges, isIngress, prios)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, exclude := range limits.ExcludeNetworks {
+		if exclude.Type == portsExclusion && exclude.PortConfig != nil {
+			portFilters, err := t.generatePortExclusionFilters(ifaceName, "1:", exclude.PortConfig, isIngress, prios)
+			if err != nil {
+				return nil, err
+			}
+			filters = append(filters, portFilters...)
+		}
+	}
+
+	// Add catch-all filters for restricted traffic (dual-stack support)
+	for _, family := range []struct {
+		enabled  bool
+		protocol string
+	}{{t.protocol.IPv4Enabled, "ip"}, {t.protocol.IPv6Enabled, "ipv6"}} {
+		if !family.enabled {
+			continue
+		}
+		priority, err := prios.take()
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, []string{
+			"tc", "filter", "add", "dev", ifaceName, "parent", "1:", "protocol", family.protocol, "prio", strconv.Itoa(priority), "u32",
+			"match", "u32", "0", "0", "flowid", limitedClass,
+		})
+	}
+
+	return filters, nil
 }
 
 // applyEgressLimits applies upload limits and latency/jitter/loss to egress traffic
@@ -333,18 +402,16 @@ func (t *TCManager) applyEgressLimits(ifaceName string, limits *types.NetworkLim
 
 		if limits.Latency != nil {
 			// Halve the latency since it applies to both egress and ingress (total RTT = 2x one-way)
-			latencyMs := (limits.Latency.ToNanoseconds() / 1000000) / 2
-			netemCmd = append(netemCmd, "delay", fmt.Sprintf("%dms", latencyMs))
+			netemCmd = append(netemCmd, "delay", halfDuration(limits.Latency))
 
 			if limits.Jitter != nil {
 				// Halve jitter as well to maintain proportion with latency
-				jitterMs := (limits.Jitter.ToNanoseconds() / 1000000) / 2
-				netemCmd = append(netemCmd, fmt.Sprintf("%dms", jitterMs))
+				netemCmd = append(netemCmd, halfDuration(limits.Jitter))
 			}
 		}
 
 		if limits.Loss != nil {
-			netemCmd = append(netemCmd, "loss", fmt.Sprintf("%.2f%%", *limits.Loss))
+			netemCmd = append(netemCmd, "loss", strconv.FormatFloat(*limits.Loss, 'f', -1, 64)+"%")
 		}
 
 		*commands = append(*commands, netemCmd)
@@ -352,38 +419,11 @@ func (t *TCManager) applyEgressLimits(ifaceName string, limits *types.NetworkLim
 	}
 
 	// Process excluded networks
-	// Note: DNS resolver not available at TC level, so DNS exclusions won't be resolved here
-	// This is handled at a higher level in the service
-	excludeRanges, err := types.ParseExcludeNetworks(limits.ExcludeNetworks, nil)
+	filters, err := t.generateFilters(ifaceName, limits, false)
 	if err != nil {
-		return fmt.Errorf("failed to parse exclude networks: %w", err)
+		return err
 	}
-
-	// Add CIDR exclusion filters with priority 1
-	exclusionFilters := t.generateExclusionFilters(ifaceName, "1:", excludeRanges, false)
-	*commands = append(*commands, exclusionFilters...)
-
-	// Add port exclusion filters with priority 1
-	for _, exclude := range limits.ExcludeNetworks {
-		if exclude.Type == "ports" && exclude.PortConfig != nil {
-			portFilters := t.generatePortExclusionFilters(ifaceName, "1:", exclude.PortConfig, false)
-			*commands = append(*commands, portFilters...)
-		}
-	}
-
-	// Add catch-all filters for restricted traffic (dual-stack support)
-	if t.protocol.IPv4Enabled {
-		*commands = append(*commands, []string{
-			"tc", "filter", "add", "dev", ifaceName, "parent", "1:", "protocol", "ip", "prio", "99", "u32",
-			"match", "u32", "0", "0", "flowid", "1:1",
-		})
-	}
-	if t.protocol.IPv6Enabled {
-		*commands = append(*commands, []string{
-			"tc", "filter", "add", "dev", ifaceName, "parent", "1:", "protocol", "ipv6", "prio", "999", "u32",
-			"match", "u32", "0", "0", "flowid", "1:1",
-		})
-	}
+	*commands = append(*commands, filters...)
 
 	return nil
 }
@@ -438,18 +478,16 @@ func (t *TCManager) applyIngressLimits(ifaceName string, limits *types.NetworkLi
 
 		if limits.Latency != nil {
 			// Halve the latency since it applies to both egress and ingress (total RTT = 2x one-way)
-			latencyMs := (limits.Latency.ToNanoseconds() / 1000000) / 2
-			netemCmd = append(netemCmd, "delay", fmt.Sprintf("%dms", latencyMs))
+			netemCmd = append(netemCmd, "delay", halfDuration(limits.Latency))
 
 			if limits.Jitter != nil {
 				// Halve jitter as well to maintain proportion with latency
-				jitterMs := (limits.Jitter.ToNanoseconds() / 1000000) / 2
-				netemCmd = append(netemCmd, fmt.Sprintf("%dms", jitterMs))
+				netemCmd = append(netemCmd, halfDuration(limits.Jitter))
 			}
 		}
 
 		if limits.Loss != nil {
-			netemCmd = append(netemCmd, "loss", fmt.Sprintf("%.2f%%", *limits.Loss))
+			netemCmd = append(netemCmd, "loss", strconv.FormatFloat(*limits.Loss, 'f', -1, 64)+"%")
 		}
 
 		*commands = append(*commands, netemCmd)
@@ -457,38 +495,11 @@ func (t *TCManager) applyIngressLimits(ifaceName string, limits *types.NetworkLi
 	}
 
 	// Process excluded networks
-	// Note: DNS resolver not available at TC level, so DNS exclusions won't be resolved here
-	// This is handled at a higher level in the service
-	excludeRanges, err := types.ParseExcludeNetworks(limits.ExcludeNetworks, nil)
+	filters, err := t.generateFilters(ifbInterface, limits, true)
 	if err != nil {
-		return fmt.Errorf("failed to parse exclude networks: %w", err)
+		return err
 	}
-
-	// Add CIDR exclusion filters for IFB with priority 1
-	exclusionFilters := t.generateExclusionFilters(ifbInterface, "1:", excludeRanges, true)
-	*commands = append(*commands, exclusionFilters...)
-
-	// Add port exclusion filters for IFB with priority 1
-	for _, exclude := range limits.ExcludeNetworks {
-		if exclude.Type == "ports" && exclude.PortConfig != nil {
-			portFilters := t.generatePortExclusionFilters(ifbInterface, "1:", exclude.PortConfig, true)
-			*commands = append(*commands, portFilters...)
-		}
-	}
-
-	// Add catch-all filters for restricted traffic (dual-stack support)
-	if t.protocol.IPv4Enabled {
-		*commands = append(*commands, []string{
-			"tc", "filter", "add", "dev", ifbInterface, "parent", "1:", "protocol", "ip", "prio", "99", "u32",
-			"match", "u32", "0", "0", "flowid", "1:1",
-		})
-	}
-	if t.protocol.IPv6Enabled {
-		*commands = append(*commands, []string{
-			"tc", "filter", "add", "dev", ifbInterface, "parent", "1:", "protocol", "ipv6", "prio", "999", "u32",
-			"match", "u32", "0", "0", "flowid", "1:1",
-		})
-	}
+	*commands = append(*commands, filters...)
 
 	// Add ingress qdisc to main interface
 	*commands = append(*commands, []string{
@@ -507,6 +518,12 @@ func (t *TCManager) applyIngressLimits(ifaceName string, limits *types.NetworkLi
 	}).Debug("Set up IFB-based ingress limits")
 
 	return nil
+}
+
+// halfDuration is half of d in microseconds, as tc reads it: exact, since
+// durations are whole microseconds and tc accepts a fraction.
+func halfDuration(d *types.Duration) string {
+	return strconv.FormatFloat(float64(d.ToNanoseconds())/2/1000, 'f', -1, 64) + "us"
 }
 
 // hasNetemLimits checks if any netem limits (latency, jitter, loss) are configured
