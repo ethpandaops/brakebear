@@ -11,8 +11,11 @@ import (
 )
 
 const (
-	// MaxFilterPriority is the largest tc filter priority (a 16-bit value).
-	MaxFilterPriority = 65535
+	// MaxFilterPriority is the largest tc filter priority one parent can hold:
+	// every u32 filter at a new priority gets its own hash table, and the
+	// kernel's cls_u32 hands out at most 0x7FF hash table ids per parent
+	// (gen_new_htid), so the 2048th priority fails with ENOMEM.
+	MaxFilterPriority = 2047
 	// MaxExclusionFilters is how many exclusion filters fit on one interface:
 	// each takes its own priority, and two are left for the catch-all filters.
 	MaxExclusionFilters = MaxFilterPriority - 2

@@ -24,9 +24,16 @@ func TestValidateRejectsExclusionsThatNeedTooManyFilters(t *testing.T) {
 	if err := validateContainer(c); err != nil {
 		t.Fatalf("README port example rejected: %v", err)
 	}
-	c.Exclusions = &ExclusionsConfig{Ports: &PortConfig{TCP: []string{"1-65535"}}}
-	if err := validateContainer(c); err == nil || !strings.Contains(err.Error(), "tc filters") {
-		t.Fatalf("every TCP port excluded: got %v, want a filter count error", err)
+	// Two filters per port: 1022 ports need 2044 and fit, 1023 need 2046 and do not.
+	c.Exclusions = &ExclusionsConfig{Ports: &PortConfig{TCP: []string{"1-1022"}}}
+	if err := validateContainer(c); err != nil {
+		t.Fatalf("2044 exclusion filters rejected: %v", err)
+	}
+	for _, ports := range []string{"1-1023", "1-65535"} {
+		c.Exclusions = &ExclusionsConfig{Ports: &PortConfig{TCP: []string{ports}}}
+		if err := validateContainer(c); err == nil || !strings.Contains(err.Error(), "tc filters") {
+			t.Fatalf("TCP ports %s excluded: got %v, want a filter count error", ports, err)
+		}
 	}
 }
 
